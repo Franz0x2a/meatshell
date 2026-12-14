@@ -132,7 +132,7 @@ fn portable_base_dir() -> Option<PathBuf> {
 /// `meatshell mcp serve` on PATH), `current_exe` can report the link itself;
 /// every path derived from it would then point at a second, stale profile
 /// beside the link instead of the installation's own one.
-fn installed_exe() -> Option<PathBuf> {
+pub(crate) fn installed_exe() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     Some(resolve_exe_link(&exe).unwrap_or(exe))
 }
@@ -2035,6 +2035,14 @@ impl ConfigStore {
         let (lo, hi) = crate::ssh::KEEPALIVE_MAX_RANGE;
         self.cache.ssh_keepalive_max = max_missed.clamp(lo, hi);
         self.apply_ssh_keepalive();
+    }
+
+    /// Mutable access to backed-up OS protocol handlers captured before MeatShell
+    /// registered itself as the handler.
+    pub fn protocol_handler_backups_mut(
+        &mut self,
+    ) -> &mut std::collections::HashMap<String, crate::protocol::ProtocolHandlerBackup> {
+        &mut self.cache.protocol_handler_backups
     }
     /// Push the saved keepalive into the SSH layer. Called on load so the
     /// GUI, `meatshell mcp serve` and automation all use the saved value.

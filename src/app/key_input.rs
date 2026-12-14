@@ -451,10 +451,21 @@ pub(super) fn wire_key_input(
                     statuses
                         .get(tab_id.as_str())
                         .filter(|st| st.state == 2)
-                        .map(|st| st.session_id.clone())
+                        .map(|st| {
+                            (
+                                st.session_id.clone(),
+                                st.adhoc_session.clone(),
+                                st.initial_sftp_path.clone(),
+                            )
+                        })
                 };
-                if let Some(session_id) = dead_session {
-                    let Some(session) = store.borrow().get(&session_id).cloned() else {
+                if let Some((session_id, adhoc_session, initial_sftp_path)) = dead_session {
+                    let Some(session) = store
+                        .borrow()
+                        .get(&session_id)
+                        .cloned()
+                        .or(adhoc_session)
+                    else {
                         return;
                     };
                     // Drop the dead shell/SFTP handles for this tab. Tell the
@@ -526,7 +537,7 @@ pub(super) fn wire_key_input(
                                 crate::i18n::t("重连中...", "Reconnecting...").into();
                         });
                     }
-                    start_session_in_tab(tab_id.as_str(), session, &ctx);
+                    start_session_in_tab(tab_id.as_str(), session, initial_sftp_path, &ctx);
                     return;
                 }
             }

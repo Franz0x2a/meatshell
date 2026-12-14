@@ -37,6 +37,11 @@ pub(crate) struct TabStatus {
     pub(crate) host: String,
     pub(crate) user: String,
     pub(crate) session_id: String,
+    /// Temporary session snapshot for protocol-launched (unsaved) tabs so
+    /// Enter-to-reconnect (#79) and tab duplication work without saving to config.
+    pub(crate) adhoc_session: Option<crate::config::Session>,
+    /// Optional initial remote directory for SFTP (e.g. `sftp://host/path`).
+    pub(crate) initial_sftp_path: Option<String>,
     pub(crate) state: u8,
     /// True for built-in local shell tabs (system:*). Those should show the
     /// local machine's resource panel, not the (empty) remote stats fields.

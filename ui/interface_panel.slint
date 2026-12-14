@@ -844,6 +844,13 @@ export component InterfacePanel inherits Rectangle {
     in-out property <bool> ssh-keepalive-enabled: true;
     in-out property <int> ssh-keepalive-interval: 30;
     in-out property <int> ssh-keepalive-max: 3;
+    // Browser URL protocol handlers (Settings › Connection, Xshell compat).
+    in-out property <bool> proto-xshell-enabled: false;
+    in-out property <bool> proto-ssh-enabled: false;
+    in-out property <bool> proto-telnet-enabled: false;
+    in-out property <bool> proto-sftp-enabled: false;
+    in-out property <string> proto-handler-status: "";
+    in-out property <bool> proto-handler-error: false;
     in-out property <bool> zen-mode: false;
     in-out property <bool> welcome-as-sidebar;
     in-out property <bool> quick-commands-as-sidebar;
@@ -1028,6 +1035,9 @@ export component InterfacePanel inherits Rectangle {
     callback set-extra-paste-shortcuts-enabled(bool);
     callback set-prompt-hint-enabled(bool);
     callback set-ssh-keepalive(bool /* enabled */, int /* interval s */, int /* max missed */);
+    callback set-protocol-handler(string /* scheme */, bool /* enabled */);
+    callback set-all-protocol-handlers(bool /* enabled */);
+    callback refresh-protocol-handlers();
     callback set-zen-mode(bool);
     callback set-welcome-as-sidebar(bool);
     callback set-quick-commands-as-sidebar(bool);
@@ -2321,6 +2331,98 @@ export component InterfacePanel inherits Rectangle {
                             root.set-ssh-keepalive(true, root.ssh-keepalive-interval, v);
                         }
                     }
+                }
+
+                Rectangle { height: 14px; }
+                SectionHeader {
+                    text: root.lang-en ? "BROWSER PROTOCOL (XSHELL COMPAT)" : "浏览器协议接管（Xshell 兼容）";
+                    height: 24px;
+                }
+                if !root.is-mac : VerticalLayout {
+                    spacing: 0;
+                    SettingRow {
+                        label: root.lang-en ? "Handle xshell:// links" : "接管 xshell:// 链接";
+                        desc: root.lang-en
+                            ? "Accept xshell:// URLs from browsers (bastion/web portals) and open them as MeatShell tabs. Disabling restores the previous handler."
+                            : "接收浏览器或堡垒机页面发起的 xshell:// 跳转并在 MeatShell 中打开标签页；关闭后自动恢复原处理程序。";
+                        Switch {
+                            on: root.proto-xshell-enabled;
+                            toggled(v) => {
+                                root.proto-xshell-enabled = v;
+                                root.set-protocol-handler("xshell", v);
+                            }
+                        }
+                    }
+                    SettingRow {
+                        label: root.lang-en ? "Handle ssh:// links" : "接管 ssh:// 链接";
+                        desc: root.lang-en
+                            ? "Register MeatShell for standard ssh:// browser and Xshell-compatible protocol links."
+                            : "将标准 ssh:// 协议链接交给 MeatShell 打开（兼容 Xshell 堡垒机默认协议）。";
+                        Switch {
+                            on: root.proto-ssh-enabled;
+                            toggled(v) => {
+                                root.proto-ssh-enabled = v;
+                                root.set-protocol-handler("ssh", v);
+                            }
+                        }
+                    }
+                    SettingRow {
+                        label: root.lang-en ? "Handle telnet:// links" : "接管 telnet:// 链接";
+                        desc: root.lang-en
+                            ? "Open telnet:// links directly in a MeatShell Telnet tab."
+                            : "将 telnet:// 协议链接直接在 MeatShell Telnet 标签页中打开。";
+                        Switch {
+                            on: root.proto-telnet-enabled;
+                            toggled(v) => {
+                                root.proto-telnet-enabled = v;
+                                root.set-protocol-handler("telnet", v);
+                            }
+                        }
+                    }
+                    SettingRow {
+                        label: root.lang-en ? "Handle sftp:// links" : "接管 sftp:// 链接";
+                        desc: root.lang-en
+                            ? "Open sftp:// links with the SFTP panel expanded at the requested path."
+                            : "打开 sftp:// 链接并自动展开 SFTP 面板进入对应远程目录。";
+                        Switch {
+                            on: root.proto-sftp-enabled;
+                            toggled(v) => {
+                                root.proto-sftp-enabled = v;
+                                root.set-protocol-handler("sftp", v);
+                            }
+                        }
+                    }
+                    SettingRow {
+                        label: root.lang-en ? "Quick setup" : "批量操作";
+                        desc: root.lang-en
+                            ? "Windows writes per-user HKCU registry keys (no admin required); Linux updates xdg-mime defaults."
+                            : "Windows 写入当前用户 HKCU 注册表（无需管理员权限）；Linux 通过 xdg-mime 配置默认应用。";
+                        show-divider: root.proto-handler-status != "";
+                        HorizontalLayout {
+                            spacing: 8px;
+                            GhostButton {
+                                text: root.lang-en ? "Enable all" : "全部启用";
+                                clicked => { root.set-all-protocol-handlers(true); }
+                            }
+                            GhostButton {
+                                text: root.lang-en ? "Restore all" : "全部恢复";
+                                clicked => { root.set-all-protocol-handlers(false); }
+                            }
+                        }
+                    }
+                    if root.proto-handler-status != "" : Text {
+                        text: root.proto-handler-status;
+                        color: root.proto-handler-error ? Theme.danger : Theme.text-muted;
+                        font-size: 11px * Theme.panel-font;
+                        wrap: word-wrap;
+                    }
+                }
+                if root.is-mac : SettingRow {
+                    label: root.lang-en ? "macOS URL schemes" : "macOS 协议关联";
+                    desc: root.lang-en
+                        ? "xshell://, ssh://, telnet:// and sftp:// are declared in Info.plist and registered automatically when MeatShell runs as an .app bundle."
+                        : "xshell://、ssh://、telnet:// 与 sftp:// 已在 Info.plist 中声明，作为 .app 应用包运行时将由 macOS 自动注册。";
+                    show-divider: false;
                 }
             }
 

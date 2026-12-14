@@ -82,6 +82,7 @@ pub struct WindowState {
     /// contain thousands of rows. UI-thread only, same lifecycle as the model.
     pub(super) transfer_row_index: Rc<RefCell<HashMap<String, usize>>>,
     pub content_size: Rc<Cell<(f32, f32)>>,
+    pub last_term_size: Arc<Mutex<(u32, u32)>>,
     /// Strong handles: both windows start hidden, and the Slint backend only
     /// keeps a component alive while its window is visible — without these
     /// they'd be destroyed as soon as `open_window` returns. Released when

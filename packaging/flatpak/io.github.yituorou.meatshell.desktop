@@ -5,11 +5,12 @@ GenericName=SSH Client
 GenericName[zh_CN]=SSH 客户端
 Comment=Lightweight Rust + Slint SSH/SFTP client
 Comment[zh_CN]=轻量级 Rust + Slint SSH/SFTP 客户端
-Exec=meatshell
+Exec=meatshell %u
 Icon=io.github.yituorou.meatshell
 Terminal=false
 # Keep one freedesktop main category so GNOME app-grid indexing is stable.
 Categories=Network;TerminalEmulator;
 Keywords=ssh;sftp;terminal;shell;
+MimeType=x-scheme-handler/xshell;x-scheme-handler/ssh;x-scheme-handler/telnet;x-scheme-handler/sftp;
 StartupNotify=true
 StartupWMClass=meatshell

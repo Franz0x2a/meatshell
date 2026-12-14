@@ -290,6 +290,18 @@ pub(super) fn sync_ssh_keepalive(window: &AppWindow, store: &ConfigStore) {
     window.set_ssh_keepalive_max(store.ssh_keepalive_max() as i32);
 }
 
+/// Probe OS protocol-handler status (`xshell://`, `ssh://`, `telnet://`,
+/// `sftp://`) and update the Settings › Connection switches.
+pub(super) fn sync_protocol_handlers(window: &AppWindow) {
+    use crate::protocol::{registration_status, ProtocolScheme, RegistrationStatus};
+
+    let is_reg = |scheme| matches!(registration_status(scheme), RegistrationStatus::RegisteredCurrent);
+    window.set_proto_xshell_enabled(is_reg(ProtocolScheme::Xshell));
+    window.set_proto_ssh_enabled(is_reg(ProtocolScheme::Ssh));
+    window.set_proto_telnet_enabled(is_reg(ProtocolScheme::Telnet));
+    window.set_proto_sftp_enabled(is_reg(ProtocolScheme::Sftp));
+}
+
 /// Show the saved external editor (#553) in Settings → SFTP.
 pub(super) fn sync_external_editor(window: &AppWindow, store: &ConfigStore) {
     let (program, args) = store.external_editor();
@@ -411,6 +423,104 @@ pub(super) fn wire_session_log_settings(ctx: &WinCtx) {
                 if let Some(w) = weak.upgrade() {
                     sync_ssh_keepalive(&w, &s);
                 }
+            }
+            registry.broadcast_config_changed();
+        });
+    }
+
+    // Browser URL protocol handlers (Settings › Connection, Xshell compat).
+    sync_protocol_handlers(window);
+    {
+        let weak = window.as_weak();
+        window.on_refresh_protocol_handlers(move || {
+            if let Some(w) = weak.upgrade() {
+                sync_protocol_handlers(&w);
+            }
+        });
+    }
+    {
+        let store = store.clone();
+        let registry = ctx.registry.clone();
+        let weak = window.as_weak();
+        window.on_set_protocol_handler(move |scheme_raw, enabled| {
+            let Some(scheme) = crate::protocol::ProtocolScheme::from_str(scheme_raw.as_str()) else {
+                return;
+            };
+            let res = {
+                let mut s = store.borrow_mut();
+                let result = if enabled {
+                    crate::protocol::register_scheme(scheme, s.protocol_handler_backups_mut())
+                } else {
+                    crate::protocol::unregister_scheme(scheme, s.protocol_handler_backups_mut())
+                };
+                if let Err(err) = s.save() {
+                    tracing::warn!("failed to save protocol handler backup: {err:#}");
+                }
+                result
+            };
+            if let Some(w) = weak.upgrade() {
+                match res {
+                    Ok(msg) => {
+                        w.set_proto_handler_error(false);
+                        w.set_proto_handler_status(msg.into());
+                    }
+                    Err(err) => {
+                        w.set_proto_handler_error(true);
+                        w.set_proto_handler_status(err.into());
+                    }
+                }
+                sync_protocol_handlers(&w);
+            }
+            registry.broadcast_config_changed();
+        });
+    }
+    {
+        let store = store.clone();
+        let registry = ctx.registry.clone();
+        let weak = window.as_weak();
+        window.on_set_all_protocol_handlers(move |enabled| {
+            let (messages, errors) = {
+                let mut s = store.borrow_mut();
+                let mut messages = Vec::new();
+                let mut errors = Vec::new();
+                for scheme in crate::protocol::ProtocolScheme::ALL {
+                    let result = if enabled {
+                        crate::protocol::register_scheme(scheme, s.protocol_handler_backups_mut())
+                    } else {
+                        crate::protocol::unregister_scheme(scheme, s.protocol_handler_backups_mut())
+                    };
+                    match result {
+                        Ok(msg) => messages.push(msg),
+                        Err(err) => errors.push(format!("{}://: {err}", scheme.as_str())),
+                    }
+                }
+                if let Err(err) = s.save() {
+                    tracing::warn!("failed to save protocol handler backups: {err:#}");
+                }
+                (messages, errors)
+            };
+            if let Some(w) = weak.upgrade() {
+                if errors.is_empty() {
+                    let summary = if enabled {
+                        format!(
+                            "{} (xshell://, ssh://, telnet://, sftp://)",
+                            t("已启用全部协议接管", "Enabled all protocol handlers")
+                        )
+                    } else if !messages.is_empty() {
+                        format!(
+                            "{} (xshell://, ssh://, telnet://, sftp://)",
+                            t("已恢复全部协议处理程序", "Restored all protocol handlers")
+                        )
+                    } else {
+                        String::new()
+                    };
+                    w.set_proto_handler_error(false);
+                    w.set_proto_handler_status(summary.into());
+                } else {
+                    w.set_proto_handler_error(true);
+                    w.set_proto_handler_status(errors.join("; ").into());
+                }
+                sync_protocol_handlers(&w);
             }
             registry.broadcast_config_changed();
         });

@@ -961,6 +961,16 @@ export component AppWindow inherits Window {
     in-out property <int> ssh-keepalive-interval: 30;
     in-out property <int> ssh-keepalive-max: 3;
     callback set-ssh-keepalive(bool, int, int);
+    // Browser URL protocol handlers (Settings › Connection, Xshell compat).
+    in-out property <bool> proto-xshell-enabled: false;
+    in-out property <bool> proto-ssh-enabled: false;
+    in-out property <bool> proto-telnet-enabled: false;
+    in-out property <bool> proto-sftp-enabled: false;
+    in-out property <string> proto-handler-status: "";
+    in-out property <bool> proto-handler-error: false;
+    callback set-protocol-handler(string, bool);
+    callback set-all-protocol-handlers(bool);
+    callback refresh-protocol-handlers();
     in-out property <bool> zen-mode: false;
     callback set-zen-mode(bool);
     // Zen empties/restores the whole dock stack without resizing the frame, so
@@ -5957,6 +5967,12 @@ export component AppWindow inherits Window {
                     ssh-keepalive-enabled <=> root.ssh-keepalive-enabled;
                     ssh-keepalive-interval <=> root.ssh-keepalive-interval;
                     ssh-keepalive-max <=> root.ssh-keepalive-max;
+                    proto-xshell-enabled <=> root.proto-xshell-enabled;
+                    proto-ssh-enabled <=> root.proto-ssh-enabled;
+                    proto-telnet-enabled <=> root.proto-telnet-enabled;
+                    proto-sftp-enabled <=> root.proto-sftp-enabled;
+                    proto-handler-status <=> root.proto-handler-status;
+                    proto-handler-error <=> root.proto-handler-error;
                     zen-mode <=> root.zen-mode;
                     welcome-as-sidebar <=> root.welcome-as-sidebar;
                     quick-commands-as-sidebar <=> root.quick-commands-as-sidebar;
@@ -6090,6 +6106,9 @@ export component AppWindow inherits Window {
                     set-extra-paste-shortcuts-enabled(v) => { root.set-extra-paste-shortcuts-enabled(v); }
                     set-prompt-hint-enabled(v) => { root.set-prompt-hint-enabled(v); }
                     set-ssh-keepalive(on, interval, max) => { root.set-ssh-keepalive(on, interval, max); }
+                    set-protocol-handler(scheme, enabled) => { root.set-protocol-handler(scheme, enabled); }
+                    set-all-protocol-handlers(enabled) => { root.set-all-protocol-handlers(enabled); }
+                    refresh-protocol-handlers => { root.refresh-protocol-handlers(); }
                     set-zen-mode(v) => { root.set-zen-mode(v); }
                     set-welcome-as-sidebar(v) => { root.set-welcome-as-sidebar(v); }
                     set-quick-commands-as-sidebar(v) => {

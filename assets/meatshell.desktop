@@ -4,7 +4,7 @@ Name=meatshell
 GenericName=SSH Client
 Comment=Lightweight Rust + Slint SSH/SFTP client
 Comment[zh_CN]=轻量级 Rust + Slint SSH/SFTP 客户端
-Exec=meatshell
+Exec=meatshell %u
 Icon=meatshell
 Terminal=false
 # Network is the single freedesktop main category; the remaining category is
@@ -12,6 +12,7 @@ Terminal=false
 # indexing inconsistent on Ubuntu 26.04.
 Categories=Network;TerminalEmulator;
 Keywords=ssh;sftp;terminal;shell;
+MimeType=x-scheme-handler/xshell;x-scheme-handler/ssh;x-scheme-handler/telnet;x-scheme-handler/sftp;
 StartupNotify=true
 StartupWMClass=meatshell
 Actions=new-window;

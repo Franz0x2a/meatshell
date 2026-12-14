@@ -26,7 +26,12 @@ pub(super) fn should_start_sftp(session: &Session) -> bool {
 /// Spawn the shell (+ SFTP) workers and their event-pump threads for an
 /// already-registered tab. Used by the initial connect and by in-place
 /// reconnect (#79); the tab/terminal/parser must already exist.
-pub(super) fn start_session_in_tab(tab_id: &str, session: Session, ctx: &ConnectCtx) {
+pub(super) fn start_session_in_tab(
+    tab_id: &str,
+    session: Session,
+    initial_sftp_path: Option<String>,
+    ctx: &ConnectCtx,
+) {
     let has_sftp = should_start_sftp(&session);
     let (initial_cols, initial_rows) = *ctx.last_term_size.lock().unwrap();
     // Resolve every ancestor on the UI thread before starting any worker.
@@ -145,7 +150,13 @@ pub(super) fn start_session_in_tab(tab_id: &str, session: Session, ctx: &Connect
                 return;
             }
             tokio::task::yield_now().await;
-            let sftp_handle = spawn_sftp(sftp_task_runtime.handle(), session, jump, sftp_tx);
+            let sftp_handle = spawn_sftp(
+                sftp_task_runtime.handle(),
+                session,
+                jump,
+                initial_sftp_path,
+                sftp_tx,
+            );
             let handles = sftp_route.lock().ok().map(|r| r.sftp_handles.clone());
             if let Some(handles) = handles {
                 if let Ok(mut handles) = handles.lock() {

@@ -541,6 +541,7 @@ pub(super) fn open_window(
             transfer_speeds: transfer_speeds.clone(),
             transfer_row_index: transfer_row_index.clone(),
             content_size: content_size.clone(),
+            last_term_size: last_term_size.clone(),
             proc_win: proc_win.clone(),
             sys_win: sys_win.clone(),
             editor_win: editor_win.clone(),

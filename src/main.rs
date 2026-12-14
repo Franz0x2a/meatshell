@@ -13,6 +13,7 @@ mod automation;
 mod cli;
 mod config;
 mod i18n;
+mod protocol;
 #[cfg(not(feature = "headless"))]
 mod layout;
 mod logging;

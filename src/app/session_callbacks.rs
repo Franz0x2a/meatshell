@@ -72,6 +72,536 @@ pub(super) fn sync_sessions_for_window(
     super::recents::publish(&window, store);
 }
 
+#[derive(Clone)]
+pub(super) struct OpenSessionOpts {
+    pub record_recent: bool,
+    pub expand_sftp: bool,
+    pub initial_sftp_path: Option<String>,
+    pub adhoc: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct OpenTarget {
+    pub weak: slint::Weak<AppWindow>,
+    pub editor: slint::Weak<EditorWindow>,
+    pub window_id: u64,
+    pub store: Rc<RefCell<ConfigStore>>,
+    pub tabs_model: Rc<VecModel<TabInfo>>,
+    pub terminals_model: Rc<VecModel<TerminalState>>,
+    pub layout: Rc<RefCell<crate::layout::Layout>>,
+    pub content_size: Rc<std::cell::Cell<(f32, f32)>>,
+    pub panes_model: Rc<VecModel<PaneInfo>>,
+    pub splitters_model: Rc<VecModel<SplitterInfo>>,
+    pub handles: Rc<RefCell<HashMap<String, SessionHandle>>>,
+    pub bufs: TermBuffers,
+    pub render_gates: RenderGates,
+    pub runtime: Arc<Runtime>,
+    pub last_term_size: Arc<Mutex<(u32, u32)>>,
+    pub sftp_handles: SftpHandles,
+    pub sftp_last_cwd: SftpLastCwd,
+    pub tab_statuses: TabStatuses,
+    pub local_snap: LocalSnap,
+    pub local_net_hist: NetHist,
+    pub sftp_follow_cd: Arc<std::sync::atomic::AtomicBool>,
+    pub tab_routes: TabRoutes,
+    pub rdp: Arc<Mutex<RdpHost>>,
+}
+
+impl OpenTarget {
+    pub(super) fn from_window(core: &Rc<AppCore>, window_id: u64) -> Option<Self> {
+        let st = core.window_states.borrow().get(&window_id)?.clone();
+        Some(Self {
+            weak: st.weak,
+            editor: st.editor_win.as_weak(),
+            window_id,
+            store: core.store.clone(),
+            tabs_model: st.tabs_model,
+            terminals_model: st.terminals_model,
+            layout: st.layout,
+            content_size: st.content_size,
+            panes_model: st.panes_model,
+            splitters_model: st.splitters_model,
+            handles: st.handles,
+            bufs: st.bufs,
+            render_gates: st.gates,
+            runtime: core.runtime.clone(),
+            last_term_size: st.last_term_size,
+            sftp_handles: st.sftp_handles,
+            sftp_last_cwd: st.sftp_last_cwd,
+            tab_statuses: st.statuses,
+            local_snap: st.local_snap,
+            local_net_hist: st.net_hist,
+            sftp_follow_cd: st.follow_cd,
+            tab_routes: core.tab_routes.clone(),
+            rdp: st.rdp,
+        })
+    }
+}
+
+pub(super) fn open_session_in_target(
+    target: &OpenTarget,
+    session: Session,
+    opts: OpenSessionOpts,
+) {
+    let id = session.id.clone();
+    if opts.record_recent {
+        if let Some(w) = target.weak.upgrade() {
+            super::recents::record(&w, &target.store, &id);
+        }
+    }
+    // ── RDP: managed embedded tab or optional system client (#558 / #636) ──
+    if session.kind == SessionKind::Rdp {
+        if session.rdp_use_system_client {
+            let message = match crate::rdp::spawn(&session) {
+                Ok(client) => {
+                    tracing::info!(
+                        client = client.client,
+                        target = %client.target,
+                        pid = client.child.id(),
+                        "opened RDP session in system client"
+                    );
+                    format!(
+                        "{} {} ({})",
+                        t(
+                            "已用系统远程桌面打开",
+                            "Opened with the system remote desktop client"
+                        ),
+                        client.client,
+                        client.target
+                    )
+                }
+                Err(err) => format!("{}: {err}", t("RDP 启动失败", "Failed to start RDP")),
+            };
+            if let Some(w) = target.weak.upgrade() {
+                w.set_ssh_import_hint(message.into());
+            }
+            return;
+        }
+        let tab_id = format!("rdp-{}", uuid::Uuid::new_v4());
+        let tab_title = session.name.clone();
+        let conn_label = format!("rdp {}:{}", session.host, session.port);
+        target.tab_statuses.lock().unwrap().insert(
+            tab_id.clone(),
+            TabStatus {
+                host: conn_label,
+                user: session.user.clone(),
+                session_id: id.clone(),
+                adhoc_session: opts.adhoc.then(|| session.clone()),
+                initial_sftp_path: opts.initial_sftp_path.clone(),
+                state: 0,
+                is_local: false,
+                is_rdp: true,
+                ..Default::default()
+            },
+        );
+        target.tabs_model.push(TabInfo {
+            id: tab_id.clone().into(),
+            title_len: tab_title_len(&tab_title),
+            title: tab_title.into(),
+            kind: "rdp".into(),
+            connected: true,
+            local: false,
+        });
+        target.layout.borrow_mut().add_tab(tab_id.clone());
+        if let Some(w) = target.weak.upgrade() {
+            refresh_panes(
+                &w,
+                &target.layout.borrow(),
+                target.content_size.get(),
+                &target.tabs_model,
+                &target.panes_model,
+                &target.splitters_model,
+            );
+            super::rdp_tabs::open(&w, &target.rdp, &tab_id, &session);
+        }
+        return;
+    }
+
+    let tab_id = format!("term-{}", uuid::Uuid::new_v4());
+    let tab_title = session.name.clone();
+    let conn_label = match session.kind {
+        SessionKind::Ssh => format!("{}@{}", session.user, session.host),
+        SessionKind::Serial => {
+            format!("{} @{}", session.serial_port, session.baud_rate)
+        }
+        SessionKind::Telnet => format!("telnet {}:{}", session.host, session.port),
+        SessionKind::Local => format!("local {}", session.name),
+        SessionKind::Rdp => format!("rdp {}:{}", session.host, session.port),
+    };
+    let has_sftp = should_start_sftp(&session);
+
+    target.tab_statuses.lock().unwrap().insert(
+        tab_id.clone(),
+        TabStatus {
+            host: conn_label.clone(),
+            user: session.user.clone(),
+            session_id: id.clone(),
+            adhoc_session: opts.adhoc.then(|| session.clone()),
+            initial_sftp_path: opts.initial_sftp_path.clone(),
+            state: 0,
+            is_local: session.kind == SessionKind::Local,
+            ..Default::default()
+        },
+    );
+
+    target.tabs_model.push(TabInfo {
+        id: tab_id.clone().into(),
+        title_len: tab_title_len(&tab_title),
+        title: tab_title.into(),
+        kind: "terminal".into(),
+        connected: false,
+        local: session.kind == SessionKind::Local,
+    });
+
+    let (
+        sftp_collapsed_default,
+        sftp_h_default,
+        sftp_w_default,
+        split_default,
+        local_dir,
+        local_bookmarks,
+        local_recent,
+        local_show_hidden,
+        local_sort_key,
+        local_sort_dir,
+    ) = target
+        .weak
+        .upgrade()
+        .map(|w| {
+            (
+                w.get_collapse_sftp_default(),
+                w.get_sftp_panel_height(),
+                w.get_sftp_panel_width(),
+                w.get_sftp_split_enabled(),
+                w.get_sftp_last_local_dir().to_string(),
+                w.get_local_bookmarks(),
+                w.get_local_recent(),
+                w.get_sftp_local_show_hidden(),
+                w.get_sftp_local_sort_key().to_string(),
+                w.get_sftp_local_sort_dir(),
+            )
+        })
+        .unwrap_or((
+            false,
+            220.0,
+            380.0,
+            false,
+            String::new(),
+            ModelRc::from(std::rc::Rc::new(VecModel::<SharedString>::default())),
+            ModelRc::from(std::rc::Rc::new(VecModel::<SharedString>::default())),
+            false,
+            String::new(),
+            0,
+        ));
+
+    let (sftp_bookmarks, sftp_recent) = {
+        let st = target.store.borrow();
+        let places = st.sftp_places(&id);
+        (
+            super::sftp_places::string_model(&places.bookmarks),
+            super::sftp_places::string_model(&places.recent),
+        )
+    };
+
+    target.terminals_model.push(TerminalState {
+        id: tab_id.clone().into(),
+        status: t("连接中...", "Connecting...").into(),
+        spans: ModelRc::from(std::rc::Rc::new(VecModel::<TermSpan>::default())),
+        cursor_row: 0,
+        cursor_col: 0,
+        rows_used: 0,
+        scroll_max: 0,
+        scroll_offset: 0,
+        is_alt_screen: false,
+        mouse_tracked: false,
+        hint_items: ModelRc::from(std::rc::Rc::new(VecModel::<SharedString>::default())),
+        hint_row: -1,
+        hint_col: 0,
+        auth_prompt: false,
+        find_matches: ModelRc::from(std::rc::Rc::new(VecModel::<TermMatch>::default())),
+        find_current: TermMatch::default(),
+        selection: ModelRc::from(std::rc::Rc::new(VecModel::<TermMatch>::default())),
+        sftp_path: opts
+            .initial_sftp_path
+            .clone()
+            .unwrap_or_else(|| "/".to_string())
+            .into(),
+        sftp_entries: ModelRc::from(std::rc::Rc::new(VecModel::<SftpEntry>::default())),
+        sftp_all_entries: ModelRc::from(std::rc::Rc::new(VecModel::<SftpEntry>::default())),
+        sftp_filter: "".into(),
+        sftp_status: if has_sftp {
+            t("SFTP 连接中...", "SFTP connecting...").into()
+        } else {
+            t(
+                "此会话类型不支持 SFTP",
+                "SFTP not available for this session",
+            )
+            .into()
+        },
+        sftp_loading: has_sftp,
+        sftp_tree_nodes: ModelRc::from(std::rc::Rc::new(VecModel::<SftpTreeNode>::default())),
+        sftp_selected_count: 0,
+        sftp_sort_key: "".into(),
+        sftp_sort_dir: 0,
+        sftp_available: has_sftp,
+        sftp_bookmarks,
+        sftp_recent,
+        sftp_bookmarked: false,
+        sftp_dual: has_sftp && split_default,
+        sftp_local_path: if local_dir.is_empty() {
+            home_display().into()
+        } else {
+            local_dir.clone().into()
+        },
+        sftp_local_entries: ModelRc::from(std::rc::Rc::new(VecModel::<SftpEntry>::default())),
+        sftp_local_status: "".into(),
+        sftp_local_loading: false,
+        sftp_local_selected_count: 0,
+        sftp_local_pane_width: 0.0,
+        sftp_local_quick_places: ModelRc::from(std::rc::Rc::new(
+            VecModel::<SftpLocalPlace>::default(),
+        )),
+        sftp_local_drive_places: ModelRc::from(std::rc::Rc::new(
+            VecModel::<SftpLocalPlace>::default(),
+        )),
+        sftp_local_bookmarks: local_bookmarks,
+        sftp_local_recent: local_recent,
+        sftp_local_bookmarked: false,
+        sftp_local_show_hidden: local_show_hidden,
+        sftp_local_sort_key: local_sort_key.into(),
+        sftp_local_sort_dir: local_sort_dir,
+        sftp_local_filter: "".into(),
+        sftp_local_all_entries: ModelRc::from(std::rc::Rc::new(
+            VecModel::<SftpEntry>::default(),
+        )),
+        sftp_suggest: empty_suggestions(),
+        sftp_local_suggest: empty_suggestions(),
+        font_size: 0,
+        tunnels: ModelRc::from(std::rc::Rc::new(VecModel::<TunnelInfo>::default())),
+        sftp_collapsed: !has_sftp || (!opts.expand_sftp && sftp_collapsed_default),
+        sftp_panel_height: sftp_h_default,
+        sftp_panel_width: sftp_w_default,
+        sftp_saved_height: sftp_h_default,
+    });
+
+    if has_sftp && split_default {
+        if let Some(w) = target.weak.upgrade() {
+            let start = if local_dir.is_empty() {
+                home_dir()
+            } else {
+                std::path::PathBuf::from(&local_dir)
+            };
+            super::sftp_local::load_dir_or_fallback(&w, &tab_id, start, home_dir());
+            super::sftp_local::refresh_places(&w, &tab_id);
+        }
+    }
+
+    let is_dark_now = target
+        .weak
+        .upgrade()
+        .map(|w| w.get_dark_mode())
+        .unwrap_or(true);
+    let (output_highlight, custom_highlight_rules, json_format_output, session_log_enabled, session_log_dir) = {
+        let settings = target.store.borrow();
+        (
+            OutputHighlightPreset::from_settings(
+                settings.output_highlight_enabled(),
+                settings.output_highlight_preset(),
+            ),
+            compile_output_rules(settings.output_highlight_rules()),
+            settings.json_format_output(),
+            settings.session_log_enabled(),
+            settings.session_log_dir(),
+        )
+    };
+    target.bufs.lock().unwrap().insert(
+        tab_id.clone(),
+        Arc::new(Mutex::new(TermBuffer {
+            parser: crate::terminal::vt_parser(24, 80, 5000),
+            find_query: String::new(),
+            find_cursor: None,
+            is_dark: is_dark_now,
+            output_highlight,
+            custom_highlight_rules,
+            json_format_output,
+            vt100_drawing: session.vt100_drawing,
+            charset: crate::terminal::CharsetTracker::default(),
+            interactive_echo_until: std::time::Instant::now(),
+            sel_anchor: None,
+            sel_focus: None,
+            sel_ranges: Vec::new(),
+            mouse_tracked: false,
+            history: VecDeque::new(),
+            prev: Vec::new(),
+            view_offset: 0,
+            scroll_accum: 0.0,
+            displayed_text: Vec::new(),
+            csi_state: CsiState::Normal,
+            csi_pending: Vec::new(),
+            osc52_clipboard: None,
+            raw: std::collections::VecDeque::new(),
+            session_log: None,
+            session_log_spec: session_log_spec(&session),
+        })),
+    );
+    with_term_buf(&target.bufs, &tab_id, |b| {
+        apply_session_log_to_buffer(b, session_log_enabled, &session_log_dir)
+    });
+    target.render_gates.lock().unwrap().insert(
+        tab_id.clone(),
+        Arc::new(TabRenderGate::new(RENDER_MIN_INTERVAL)),
+    );
+    target.sftp_last_cwd.lock().unwrap().remove(&tab_id);
+    target.layout.borrow_mut().add_tab(tab_id.clone());
+    if let Some(w) = target.weak.upgrade() {
+        refresh_panes(
+            &w,
+            &target.layout.borrow(),
+            target.content_size.get(),
+            &target.tabs_model,
+            &target.panes_model,
+            &target.splitters_model,
+        );
+    }
+
+    let ctx = ConnectCtx {
+        weak: target.weak.clone(),
+        editor: target.editor.clone(),
+        window_id: target.window_id,
+        runtime: target.runtime.clone(),
+        handles: target.handles.clone(),
+        sftp_handles: target.sftp_handles.clone(),
+        sftp_last_cwd: target.sftp_last_cwd.clone(),
+        bufs: target.bufs.clone(),
+        render_gates: target.render_gates.clone(),
+        tab_statuses: target.tab_statuses.clone(),
+        local_snap: target.local_snap.clone(),
+        local_net_hist: target.local_net_hist.clone(),
+        last_term_size: target.last_term_size.clone(),
+        sftp_follow_cd: target.sftp_follow_cd.clone(),
+        store: target.store.clone(),
+        tab_routes: target.tab_routes.clone(),
+    };
+    start_session_in_tab(&tab_id, session, opts.initial_sftp_path, &ctx);
+}
+
+pub(super) fn open_urls_in_window(
+    core: &Rc<AppCore>,
+    window_id: u64,
+    urls: Vec<crate::app::launch::LaunchUrl>,
+) {
+    let Some(target) = OpenTarget::from_window(core, window_id) else {
+        return;
+    };
+    for item in urls {
+        let safe_url = crate::protocol::redact_url(&item.url);
+        let mut req = match crate::protocol::parse_url(&item.url) {
+            Ok(req) => req,
+            Err(err) => {
+                tracing::warn!(url = %safe_url, "failed to parse protocol URL: {err}");
+                if let Some(w) = target.weak.upgrade() {
+                    w.set_ssh_import_hint(
+                        format!("{}: {safe_url}", t("无法解析协议链接", "Invalid protocol URL"))
+                            .into(),
+                    );
+                }
+                continue;
+            }
+        };
+        if let Some(kp) = item.key_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if req.key_path.is_empty() {
+                req.key_path = kp.to_string();
+            }
+        }
+        tracing::info!(scheme = req.scheme.as_str(), url = %safe_url, "opening protocol URL");
+        let resolved = {
+            let store = core.store.borrow();
+            crate::protocol::resolve_request(&req, store.sessions())
+        };
+        match resolved {
+            crate::protocol::ResolvedTarget::Saved {
+                session,
+                expand_sftp,
+                initial_sftp_path,
+            } => {
+                open_session_in_target(
+                    &target,
+                    session,
+                    OpenSessionOpts {
+                        record_recent: true,
+                        expand_sftp,
+                        initial_sftp_path,
+                        adhoc: false,
+                    },
+                );
+            }
+            crate::protocol::ResolvedTarget::Adhoc {
+                session,
+                expand_sftp,
+                initial_sftp_path,
+            } => {
+                open_session_in_target(
+                    &target,
+                    session,
+                    OpenSessionOpts {
+                        record_recent: false,
+                        expand_sftp,
+                        initial_sftp_path,
+                        adhoc: true,
+                    },
+                );
+            }
+        }
+    }
+}
+
+pub(super) fn open_urls_in_app(
+    core: &Rc<AppCore>,
+    urls: Vec<crate::app::launch::LaunchUrl>,
+    new_window: bool,
+) {
+    if urls.is_empty() {
+        return;
+    }
+    let existing = if new_window {
+        None
+    } else {
+        core.window_states
+            .borrow()
+            .iter()
+            .max_by_key(|(id, _)| *id)
+            .and_then(|(id, st)| st.weak.upgrade().map(|w| (*id, w)))
+    };
+
+    if let Some((wid, w)) = existing {
+        if !w.window().is_visible() {
+            if let Err(err) = w.show() {
+                tracing::warn!("failed to restore window for protocol URL: {err}");
+            }
+        }
+        open_urls_in_window(core, wid, urls);
+        raise_to_front(&w);
+        return;
+    }
+
+    match open_window(core.clone(), new_window, None) {
+        Ok(wid) => {
+            open_urls_in_window(core, wid, urls);
+            let win = core
+                .window_states
+                .borrow()
+                .get(&wid)
+                .and_then(|st| st.weak.upgrade());
+            if let Some(w) = win {
+                raise_to_front(&w);
+            }
+        }
+        Err(err) => {
+            tracing::warn!("failed to open window for protocol URL: {err:#}");
+        }
+    }
+}
+
 /// Parse the batch-import textarea (#150). Each non-empty, non-`#` line is
 /// `host|port|user|password|name`; trailing fields are optional (port → 22,
 /// user → root, password → none, name → user@host). A leading header row such as
@@ -1331,31 +1861,37 @@ pub(super) fn wire_session_callbacks(
         });
     }
 
+    let open_target = OpenTarget {
+        weak: window.as_weak(),
+        editor: editor_win.as_weak(),
+        window_id,
+        store: store.clone(),
+        tabs_model: tabs_model.clone(),
+        terminals_model: terminals_model.clone(),
+        layout: layout.clone(),
+        content_size: content_size.clone(),
+        panes_model: panes_model.clone(),
+        splitters_model: splitters_model.clone(),
+        handles: handles.clone(),
+        bufs: bufs.clone(),
+        render_gates: render_gates.clone(),
+        runtime: runtime.clone(),
+        last_term_size: last_term_size.clone(),
+        sftp_handles: sftp_handles.clone(),
+        sftp_last_cwd: sftp_last_cwd.clone(),
+        tab_statuses: tab_statuses.clone(),
+        local_snap: local_snap.clone(),
+        local_net_hist: local_net_hist.clone(),
+        sftp_follow_cd: sftp_follow_cd.clone(),
+        tab_routes: tab_routes.clone(),
+        rdp: rdp.clone(),
+    };
+
     // Connect session -> open a new terminal tab.
     {
         let weak = window.as_weak();
         let store = store.clone();
-        let tabs_model = tabs_model.clone();
-        let terminals_model = terminals_model.clone();
-        let layout = layout.clone();
-        let content_size = content_size.clone();
-        let handles = handles.clone();
-        let bufs = bufs.clone();
-        let render_gates = render_gates.clone();
-        let runtime = runtime.clone();
-        let last_term_size = last_term_size.clone();
-        let sftp_handles = sftp_handles.clone();
-        let sftp_last_cwd = sftp_last_cwd.clone();
-        let tab_statuses = tab_statuses.clone();
-        let local_snap = local_snap.clone();
-        let local_net_hist = local_net_hist.clone();
-        let sftp_follow_cd = sftp_follow_cd.clone();
-        let tab_routes = tab_routes.clone();
-        // The RDP branch (#558) registers its tab on its own, without a terminal
-        // state, so it re-flattens the panes itself.
-        let connect_panes = panes_model.clone();
-        let connect_splitters = splitters_model.clone();
-        let connect_rdp = rdp.clone();
+        let target = open_target.clone();
         let repeat_guard = RefCell::new(DoubleClickGuard::default());
         window.on_connect_session(move |id: SharedString| {
             let id = id.to_string();
@@ -1392,390 +1928,38 @@ pub(super) fn wire_session_callbacks(
                     None => return,
                 }
             };
-            // Recent connections (welcome page / empty main area). RDP counts
-            // too: it is a connection, just in the system client's window.
-            if let Some(w) = weak.upgrade() {
-                super::recents::record(&w, &store, &id);
-            }
-            // ── RDP: a real tab that owns the system client (#558) ──
-            // The desktop still opens in the client's own window — meatshell
-            // does not speak RDP — but the session now lives in the tab strip:
-            // it can be switched to, shows its state, and closing the tab hangs
-            // the client up instead of leaving an orphan window behind.
-            if session.kind == SessionKind::Rdp {
-                if session.rdp_use_system_client {
-                    let message = match crate::rdp::spawn(&session) {
-                        Ok(client) => {
-                            tracing::info!(
-                                client = client.client,
-                                target = %client.target,
-                                pid = client.child.id(),
-                                "opened RDP session in system client"
-                            );
-                            format!(
-                                "{} {} ({})",
-                                t(
-                                    "已用系统远程桌面打开",
-                                    "Opened with the system remote desktop client"
-                                ),
-                                client.client,
-                                client.target
-                            )
-                        }
-                        Err(err) => format!("{}: {err}", t("RDP 启动失败", "Failed to start RDP")),
-                    };
-                    if let Some(w) = weak.upgrade() {
-                        w.set_ssh_import_hint(message.into());
-                    }
-                    return;
-                }
-                let tab_id = format!("rdp-{}", uuid::Uuid::new_v4());
-                let tab_title = session.name.clone();
-                let conn_label = format!("rdp {}:{}", session.host, session.port);
-                tab_statuses.lock().unwrap().insert(
-                    tab_id.clone(),
-                    TabStatus {
-                        host: conn_label,
-                        user: session.user.clone(),
-                        session_id: id.clone(),
-                        state: 0,
-                        is_local: false,
-                        is_rdp: true,
-                        ..Default::default()
-                    },
-                );
-                tabs_model.push(TabInfo {
-                    id: tab_id.clone().into(),
-                    title_len: tab_title_len(&tab_title),
-                    title: tab_title.into(),
-                    kind: "rdp".into(),
-                    // "Running" from the strip's point of view; the card turns
-                    // the dot amber once the client exits.
-                    connected: true,
-                    local: false,
-                });
-                layout.borrow_mut().add_tab(tab_id.clone());
-                if let Some(w) = weak.upgrade() {
-                    refresh_panes(
-                        &w,
-                        &layout.borrow(),
-                        content_size.get(),
-                        &tabs_model,
-                        &connect_panes,
-                        &connect_splitters,
-                    );
-                    super::rdp_tabs::open(&w, &connect_rdp, &tab_id, &session);
-                }
-                return;
-            }
-            let tab_id = format!("term-{}", uuid::Uuid::new_v4());
-            let tab_title = session.name.clone();
-
-            // Connection label shown in the sidebar / status line, per transport.
-            let conn_label = match session.kind {
-                SessionKind::Ssh => format!("{}@{}", session.user, session.host),
-                SessionKind::Serial => {
-                    format!("{} @{}", session.serial_port, session.baud_rate)
-                }
-                SessionKind::Telnet => format!("telnet {}:{}", session.host, session.port),
-                SessionKind::Local => format!("local {}", session.name),
-                // RDP has its own tab branch above (#558); this label only
-                // exists so the match stays exhaustive.
-                SessionKind::Rdp => format!("rdp {}:{}", session.host, session.port),
-            };
-            // Compatibility mode also suppresses the SFTP side-channel so
-            // bastions that only permit one proxied PTY connection stay alive.
-            let has_sftp = should_start_sftp(&session);
-
-            // Seed the per-tab status so the sidebar shows "连接中 host" the
-            // moment this tab becomes active (the `changed active-tab-id`
-            // handler fires refresh-sidebar right after set_active_tab_id below).
-            tab_statuses.lock().unwrap().insert(
-                tab_id.clone(),
-                TabStatus {
-                    host: conn_label.clone(),
-                    user: session.user.clone(),
-                    session_id: id.clone(),
-                    state: 0,
-                    is_local: session.kind == SessionKind::Local,
-                    ..Default::default()
+            open_session_in_target(
+                &target,
+                session,
+                OpenSessionOpts {
+                    record_recent: true,
+                    expand_sftp: false,
+                    initial_sftp_path: None,
+                    adhoc: false,
                 },
             );
-
-            // Register tab + terminal state (SFTP fields start empty/loading).
-            tabs_model.push(TabInfo {
-                id: tab_id.clone().into(),
-                title_len: tab_title_len(&tab_title),
-                title: tab_title.into(),
-                kind: "terminal".into(),
-                connected: false,
-                // Local shells offer "Add to session list" (#501).
-                local: session.kind == SessionKind::Local,
-            });
-            // Each session keeps its own SFTP collapse state + sizes, seeded from
-            // the global defaults (the "collapse SFTP by default" pref and the
-            // persisted panel sizes) so they no longer bleed across panes (#v0.5).
-            let (
-                sftp_collapsed_default,
-                sftp_h_default,
-                sftp_w_default,
-                split_default,
-                local_dir,
-                local_bookmarks,
-                local_recent,
-                local_show_hidden,
-                local_sort_key,
-                local_sort_dir,
-            ) = weak
-                .upgrade()
-                .map(|w| {
-                    (
-                        w.get_collapse_sftp_default(),
-                        w.get_sftp_panel_height(),
-                        w.get_sftp_panel_width(),
-                        w.get_sftp_split_enabled(),
-                        w.get_sftp_last_local_dir().to_string(),
-                        w.get_local_bookmarks(),
-                        w.get_local_recent(),
-                        w.get_sftp_local_show_hidden(),
-                        w.get_sftp_local_sort_key().to_string(),
-                        w.get_sftp_local_sort_dir(),
-                    )
-                })
-                .unwrap_or((
-                    false,
-                    220.0,
-                    380.0,
-                    false,
-                    String::new(),
-                    ModelRc::from(std::rc::Rc::new(VecModel::<SharedString>::default())),
-                    ModelRc::from(std::rc::Rc::new(VecModel::<SharedString>::default())),
-                    false,
-                    String::new(),
-                    0,
-                ));
-            terminals_model.push(TerminalState {
-                id: tab_id.clone().into(),
-                status: t("连接中...", "Connecting...").into(),
-                spans: ModelRc::from(std::rc::Rc::new(VecModel::<TermSpan>::default())),
-                cursor_row: 0,
-                cursor_col: 0,
-                rows_used: 0,
-                scroll_max: 0,
-                scroll_offset: 0,
-                is_alt_screen: false,
-                mouse_tracked: false,
-                hint_items: ModelRc::from(std::rc::Rc::new(VecModel::<SharedString>::default())),
-                hint_row: -1,
-                hint_col: 0,
-                auth_prompt: false,
-                find_matches: ModelRc::from(std::rc::Rc::new(VecModel::<TermMatch>::default())),
-                find_current: TermMatch::default(),
-                selection: ModelRc::from(std::rc::Rc::new(VecModel::<TermMatch>::default())),
-                sftp_path: "/".into(),
-                sftp_entries: ModelRc::from(std::rc::Rc::new(VecModel::<SftpEntry>::default())),
-                sftp_all_entries: ModelRc::from(std::rc::Rc::new(
-                    VecModel::<SftpEntry>::default(),
-                )),
-                sftp_filter: "".into(),
-                sftp_status: if has_sftp {
-                    t("SFTP 连接中...", "SFTP connecting...").into()
-                } else {
-                    t(
-                        "此会话类型不支持 SFTP",
-                        "SFTP not available for this session",
-                    )
-                    .into()
-                },
-                sftp_loading: has_sftp,
-                sftp_tree_nodes: ModelRc::from(std::rc::Rc::new(
-                    VecModel::<SftpTreeNode>::default(),
-                )),
-                sftp_selected_count: 0,
-                sftp_sort_key: "".into(),
-                sftp_sort_dir: 0,
-                sftp_available: has_sftp,
-                sftp_bookmarks: {
-                    let places = store.borrow().sftp_places(&id);
-                    super::sftp_places::string_model(&places.bookmarks)
-                },
-                sftp_recent: {
-                    let places = store.borrow().sftp_places(&id);
-                    super::sftp_places::string_model(&places.recent)
-                },
-                sftp_bookmarked: false,
-                // The split view and the last local folder are remembered (#532);
-                // a folder that no longer exists falls back to the home folder
-                // when the pane first lists it.
-                sftp_dual: has_sftp && split_default,
-                sftp_local_path: if local_dir.is_empty() {
-                    home_display().into()
-                } else {
-                    local_dir.clone().into()
-                },
-                sftp_local_entries: ModelRc::from(std::rc::Rc::new(
-                    VecModel::<SftpEntry>::default(),
-                )),
-                sftp_local_status: "".into(),
-                sftp_local_loading: false,
-                sftp_local_selected_count: 0,
-                // 0 = an even local/remote split; set when the divider is dragged.
-                sftp_local_pane_width: 0.0,
-                sftp_local_quick_places: ModelRc::from(std::rc::Rc::new(
-                    VecModel::<SftpLocalPlace>::default(),
-                )),
-                sftp_local_drive_places: ModelRc::from(std::rc::Rc::new(
-                    VecModel::<SftpLocalPlace>::default(),
-                )),
-                // Machine-wide local places; refreshed again whenever they change.
-                sftp_local_bookmarks: local_bookmarks,
-                sftp_local_recent: local_recent,
-                sftp_local_bookmarked: false,
-                sftp_local_show_hidden: local_show_hidden,
-                sftp_local_sort_key: local_sort_key.into(),
-                sftp_local_sort_dir: local_sort_dir,
-                sftp_local_filter: "".into(),
-                sftp_local_all_entries: ModelRc::from(std::rc::Rc::new(
-                    VecModel::<SftpEntry>::default(),
-                )),
-                sftp_suggest: empty_suggestions(),
-                sftp_local_suggest: empty_suggestions(),
-                font_size: 0,
-                tunnels: ModelRc::from(std::rc::Rc::new(VecModel::<TunnelInfo>::default())),
-                sftp_collapsed: !has_sftp || sftp_collapsed_default,
-                sftp_panel_height: sftp_h_default,
-                sftp_panel_width: sftp_w_default,
-                sftp_saved_height: sftp_h_default,
-            });
-            // A restored split view lists its remembered folder right away —
-            // the pane would otherwise stay blank until it is toggled (#532).
-            if has_sftp && split_default {
-                if let Some(w) = weak.upgrade() {
-                    let start = if local_dir.is_empty() {
-                        home_dir()
-                    } else {
-                        std::path::PathBuf::from(&local_dir)
-                    };
-                    super::sftp_local::load_dir_or_fallback(&w, &tab_id, start, home_dir());
-                    super::sftp_local::refresh_places(&w, &tab_id);
-                }
-            }
-            // Create vt100 parser for this tab (default 24×80; resized on first
-            // terminal-resize callback). 5000-line scrollback is stored for
-            // future scroll-navigation support.
-            let is_dark_now = weak.upgrade().map(|w| w.get_dark_mode()).unwrap_or(true);
-            let (output_highlight, custom_highlight_rules) = {
-                let settings = store.borrow();
-                (
-                    OutputHighlightPreset::from_settings(
-                        settings.output_highlight_enabled(),
-                        settings.output_highlight_preset(),
-                    ),
-                    compile_output_rules(settings.output_highlight_rules()),
-                )
-            };
-            bufs.lock().unwrap().insert(
-                tab_id.clone(),
-                Arc::new(Mutex::new(TermBuffer {
-                    parser: crate::terminal::vt_parser(24, 80, 5000),
-                    find_query: String::new(),
-                    find_cursor: None,
-                    is_dark: is_dark_now,
-                    output_highlight,
-                    custom_highlight_rules,
-                    json_format_output: store.borrow().json_format_output(),
-                    vt100_drawing: session.vt100_drawing,
-                    charset: crate::terminal::CharsetTracker::default(),
-                    interactive_echo_until: std::time::Instant::now(),
-                    sel_anchor: None,
-                    sel_focus: None,
-                    sel_ranges: Vec::new(),
-                    mouse_tracked: false,
-                    history: VecDeque::new(),
-                    prev: Vec::new(),
-                    view_offset: 0,
-                    scroll_accum: 0.0,
-                    displayed_text: Vec::new(),
-                    csi_state: CsiState::Normal,
-                    csi_pending: Vec::new(),
-                    osc52_clipboard: None,
-                    raw: std::collections::VecDeque::new(),
-                    session_log: None,
-                    session_log_spec: session_log_spec(&session),
-                })),
-            );
-            // Session logging (#265): open the transcript before the first
-            // byte arrives.
-            {
-                let (enabled, dir) = {
-                    let settings = store.borrow();
-                    (settings.session_log_enabled(), settings.session_log_dir())
-                };
-                with_term_buf(&bufs, &tab_id, |b| {
-                    apply_session_log_to_buffer(b, enabled, &dir)
-                });
-            }
-            render_gates.lock().unwrap().insert(
-                tab_id.clone(),
-                Arc::new(TabRenderGate::new(RENDER_MIN_INTERVAL)),
-            );
-            // No followed-cwd yet: the first OSC 7 always triggers a follow.
-            sftp_last_cwd.lock().unwrap().remove(&tab_id);
-            // Add the new tab to the focused pane and re-flatten (this also sets
-            // active-tab-id to the new tab via refresh_panes).
-            layout.borrow_mut().add_tab(tab_id.clone());
-            if let Some(w) = weak.upgrade() {
-                refresh_panes(
-                    &w,
-                    &layout.borrow(),
-                    content_size.get(),
-                    &tabs_model,
-                    &panes_model,
-                    &splitters_model,
-                );
-            }
-
-            // Spawn the shell (+ SFTP) workers and their event-pump threads.
-            // Shared with in-place reconnect (#79) via start_session_in_tab.
-            let ctx = ConnectCtx {
-                weak: weak.clone(),
-                editor: editor_win.as_weak(),
-                window_id,
-                runtime: runtime.clone(),
-                handles: handles.clone(),
-                sftp_handles: sftp_handles.clone(),
-                sftp_last_cwd: sftp_last_cwd.clone(),
-                bufs: bufs.clone(),
-                render_gates: render_gates.clone(),
-                tab_statuses: tab_statuses.clone(),
-                local_snap: local_snap.clone(),
-                local_net_hist: local_net_hist.clone(),
-                last_term_size: last_term_size.clone(),
-                sftp_follow_cd: sftp_follow_cd.clone(),
-                store: store.clone(),
-                tab_routes: tab_routes.clone(),
-            };
-            start_session_in_tab(&tab_id, session, &ctx);
         });
     }
 
     // Duplicate a tab's connection (#v0.5): open a fresh tab to the same saved
-    // session, landing in the same pane as the source tab.
+    // (or ad-hoc protocol) session, landing in the same pane as the source tab.
     {
         let weak = window.as_weak();
         let tab_statuses = tab_statuses.clone();
         let layout = layout.clone();
+        let target = open_target;
         window.on_tab_duplicate(move |tab_id: SharedString| {
             let tab_id = tab_id.to_string();
-            let session_id = tab_statuses
-                .lock()
-                .unwrap()
-                .get(&tab_id)
-                .map(|s| s.session_id.clone())
-                .unwrap_or_default();
-            if session_id.is_empty() {
+            let info = tab_statuses.lock().unwrap().get(&tab_id).map(|s| {
+                (
+                    s.session_id.clone(),
+                    s.adhoc_session.clone(),
+                    s.initial_sftp_path.clone(),
+                )
+            });
+            let Some((session_id, adhoc_session, initial_sftp_path)) = info else {
                 return;
-            }
+            };
             // Land the new tab in the same pane as the source. Read the pane id
             // into a local first so the immutable borrow is dropped before the
             // borrow_mut (else RefCell panics on the overlapping borrow).
@@ -1783,8 +1967,23 @@ pub(super) fn wire_session_callbacks(
             if let Some(pane) = pane {
                 layout.borrow_mut().focused = pane;
             }
-            if let Some(w) = weak.upgrade() {
-                w.invoke_connect_session(session_id.into());
+            if let Some(mut sess) = adhoc_session {
+                sess.id = uuid::Uuid::new_v4().to_string();
+                let expand_sftp = initial_sftp_path.is_some();
+                open_session_in_target(
+                    &target,
+                    sess,
+                    OpenSessionOpts {
+                        record_recent: false,
+                        expand_sftp,
+                        initial_sftp_path,
+                        adhoc: true,
+                    },
+                );
+            } else if !session_id.is_empty() {
+                if let Some(w) = weak.upgrade() {
+                    w.invoke_connect_session(session_id.into());
+                }
             }
         });
     }
@@ -1935,6 +2134,7 @@ pub(super) fn listen_for_config_changes(ctx: &WinCtx, sessions_model: &Rc<VecMod
                 w.set_term_font_size(store.borrow().font_size() as f32);
                 // SSH keepalive (#515) is a client-wide setting.
                 super::settings_callbacks::sync_ssh_keepalive(&w, &store.borrow());
+                super::settings_callbacks::sync_protocol_handlers(&w);
                 // Docked vs detached editor (#494) is a global preference.
                 w.set_editor_embedded(store.borrow().editor_embedded());
                 super::settings_callbacks::sync_external_editor(&w, &store.borrow());

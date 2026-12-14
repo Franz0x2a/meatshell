@@ -1,4 +1,5 @@
-use crate::app::single_instance::{acquire, Instance};
+use crate::app::launch::LaunchUrl;
+use crate::app::single_instance::{acquire, acquire_with_message, Instance, IpcCommand};
 use std::sync::mpsc;
 
 /// Per-pid dir, per-test endpoint filename. Cargo runs tests in the same
@@ -118,5 +119,45 @@ fn plain_acquire_does_not_forward_to_primary() {
         rx.recv_timeout(std::time::Duration::from_millis(300))
             .is_err(),
         "plain launch must not deliver a message to the primary"
+    );
+}
+
+#[test]
+fn open_urls_command_forwards_and_decodes_over_ipc() {
+    let path = temp_socket_path("open_urls_command_forwards_and_decodes_over_ipc");
+    let (tx, rx) = mpsc::channel();
+
+    let instance = acquire(&path, false).expect("primary acquire");
+    let Instance::Primary { listen } = instance else {
+        panic!("first acquire must be primary");
+    };
+    std::thread::spawn(move || {
+        listen.spawn(move |msg| {
+            let _ = tx.send(msg);
+        });
+    });
+
+    std::thread::sleep(std::time::Duration::from_millis(100));
+
+    let cmd = IpcCommand::OpenUrls {
+        urls: vec![LaunchUrl {
+            url: "xshell://ssh://ops@10.0.0.8:2222".to_string(),
+            key_path: Some("C:\\keys\\id_ed25519".to_string()),
+        }],
+        new_window: true,
+    };
+    let encoded = cmd.encode_line();
+    match acquire_with_message(&path, Some(&encoded)).expect("forward open-urls") {
+        Instance::Forwarded => {}
+        Instance::Primary { .. } => panic!("second acquire must forward"),
+    }
+
+    let msg = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("primary should receive open-urls message");
+    assert_eq!(IpcCommand::decode_line(&msg), Some(cmd));
+    assert_eq!(
+        IpcCommand::decode_line("new-window"),
+        Some(IpcCommand::NewWindow)
     );
 }

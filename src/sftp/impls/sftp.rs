@@ -224,13 +224,14 @@ pub fn spawn_sftp(
     runtime: &tokio::runtime::Handle,
     session: Session,
     jump: Vec<Session>,
+    initial_path: Option<String>,
     events: UnboundedSender<SessionEvent>,
 ) -> SftpHandle {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let self_tx = cmd_tx.clone();
     let events_err = events.clone();
     let join = runtime.spawn(crate::ssh::inherit_automation_cancellation(async move {
-        if let Err(err) = run_sftp(session, jump, cmd_rx, self_tx, events).await {
+        if let Err(err) = run_sftp(session, jump, initial_path, cmd_rx, self_tx, events).await {
             let _ = events_err.send(SessionEvent::SftpStatus(friendly_sftp_error(&err)));
         }
     }));
@@ -314,6 +315,7 @@ async fn sync_tree_dir(
 async fn run_sftp(
     session: Session,
     jump: Vec<Session>,
+    initial_path: Option<String>,
     mut commands: UnboundedReceiver<SftpCommand>,
     self_tx: UnboundedSender<SftpCommand>,
     events: UnboundedSender<SessionEvent>,
@@ -545,39 +547,70 @@ async fn run_sftp(
     let cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
-    // Resolve the home directory and do an initial listing.
+    // Resolve the home directory and do an initial listing (or open the
+    // protocol-requested initial path, falling back to home on error).
     let home = sftp
         .canonicalize(".")
         .await
         .unwrap_or_else(|_| "/".to_string());
-    let _ = events.send(SessionEvent::SftpStatus(format!(
-        "{} {}...",
-        t("SFTP 加载", "SFTP loading"),
-        home
-    )));
-    match list_dir_impl(&sftp, &home).await {
-        Ok(entries) => {
-            // Prefer painting names with the listing: wait briefly for the
-            // connect-time full getent dump that started above.
-            wait_owner_prefetch(&names_ready_rx, Duration::from_secs(3)).await;
-            let mut entries = entries;
-            let need = owner_cache.lock().unwrap().apply(&mut entries);
-            let _ = events.send(SessionEvent::SftpEntries {
-                path: home.clone(),
-                entries: entries.clone(),
+    let requested = match initial_path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        Some(req) => Some(sftp.canonicalize(req).await.unwrap_or_else(|_| req.to_string())),
+        None => None,
+    };
+
+    let list_and_publish = |dir: String, entries: Vec<RemoteEntry>| {
+        let mut entries = entries;
+        let need = owner_cache.lock().unwrap().apply(&mut entries);
+        let _ = events.send(SessionEvent::SftpEntries {
+            path: dir.clone(),
+            entries: entries.clone(),
+        });
+        if !need.is_complete() {
+            let _ = self_tx.send(SftpCommand::EnrichEntries {
+                path: dir.clone(),
+                entries,
             });
-            // Defer any remaining remote name lookup so directory-tree init can
-            // run first; the command loop's EnrichEntries repaints with names.
-            if !need.is_complete() {
-                let _ = self_tx.send(SftpCommand::EnrichEntries {
-                    path: home.clone(),
-                    entries,
-                });
-            }
-            let _ = events.send(SessionEvent::SftpStatus(home.clone()));
         }
-        Err(e) => {
-            let _ = events.send(SessionEvent::SftpError(list_error_msg(&home, &e)));
+        let _ = events.send(SessionEvent::SftpStatus(dir));
+    };
+
+    let mut start_dir = home.clone();
+    if let Some(target) = requested {
+        let _ = events.send(SessionEvent::SftpStatus(format!(
+            "{} {}...",
+            t("SFTP 加载", "SFTP loading"),
+            target
+        )));
+        match list_dir_impl(&sftp, &target).await {
+            Ok(entries) => {
+                wait_owner_prefetch(&names_ready_rx, Duration::from_secs(3)).await;
+                list_and_publish(target.clone(), entries);
+                start_dir = target;
+            }
+            Err(e) => {
+                let _ = events.send(SessionEvent::SftpError(list_error_msg(&target, &e)));
+                if let Ok(entries) = list_dir_impl(&sftp, &home).await {
+                    wait_owner_prefetch(&names_ready_rx, Duration::from_secs(3)).await;
+                    list_and_publish(home.clone(), entries);
+                }
+            }
+        }
+    } else {
+        let _ = events.send(SessionEvent::SftpStatus(format!(
+            "{} {}...",
+            t("SFTP 加载", "SFTP loading"),
+            home
+        )));
+        match list_dir_impl(&sftp, &home).await {
+            Ok(entries) => {
+                // Prefer painting names with the listing: wait briefly for the
+                // connect-time full getent dump that started above.
+                wait_owner_prefetch(&names_ready_rx, Duration::from_secs(3)).await;
+                list_and_publish(home.clone(), entries);
+            }
+            Err(e) => {
+                let _ = events.send(SessionEvent::SftpError(list_error_msg(&home, &e)));
+            }
         }
     }
 
@@ -588,15 +621,15 @@ async fn run_sftp(
         std::collections::HashMap::new();
     let mut tree_expanded: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    // Fetch root "/" subdirs, then expand path down to home.
+    // Fetch root "/" subdirs, then expand path down to start_dir.
     let root_dirs = list_dirs_only_impl(&sftp, "/").await.unwrap_or_default();
     tree_dirs.insert("/".to_string(), root_dirs);
     tree_expanded.insert("/".to_string());
 
-    // Walk each path segment from "/" toward home, expanding as we go.
-    if home != "/" {
+    // Walk each path segment from "/" toward start_dir, expanding as we go.
+    if start_dir != "/" {
         let mut current = "/".to_string();
-        for segment in home.trim_start_matches('/').split('/') {
+        for segment in start_dir.trim_start_matches('/').split('/') {
             if segment.is_empty() {
                 continue;
             }

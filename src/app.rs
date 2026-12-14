@@ -66,6 +66,8 @@ mod transfer_rate;
 mod transfer_speeds;
 mod tray;
 mod update;
+#[cfg(target_os = "macos")]
+mod url_event_mac;
 mod tunnel_callbacks;
 mod webdav;
 mod window;
@@ -245,7 +247,7 @@ thread_local! {
 ///
 /// Windows gets its icon from the `.ico` embedded by winresource at link
 /// time; macOS from the app bundle — neither path needs runtime decoding.
-pub fn run(_intent: crate::app::launch::LaunchIntent) -> Result<()> {
+pub fn run(intent: crate::app::launch::LaunchIntent) -> Result<()> {
     // Load the renderer preference before creating any Slint window. Reuse the
     // same store for the rest of the app so startup does not read the config
     // twice merely to select a backend (#280).
@@ -269,7 +271,16 @@ pub fn run(_intent: crate::app::launch::LaunchIntent) -> Result<()> {
     // process snapshots could otherwise overwrite each other's saved sessions.
     // IPC failure may still fall through; ConfigStore rejects stale writes.
     let si_path = crate::app::single_instance::socket_path();
-    let instance = match crate::app::single_instance::acquire(&si_path, true) {
+    let forward_cmd = if intent.open_urls.is_empty() {
+        crate::app::single_instance::IpcCommand::NewWindow
+    } else {
+        crate::app::single_instance::IpcCommand::OpenUrls {
+            urls: intent.open_urls.clone(),
+            new_window: intent.new_window,
+        }
+    };
+    let forward_msg = forward_cmd.encode_line();
+    let instance = match crate::app::single_instance::acquire_with_message(&si_path, Some(&forward_msg)) {
         Ok(i) => Some(i),
         Err(e) => {
             tracing::warn!("single-instance acquire failed: {e}");
@@ -297,8 +308,8 @@ pub fn run(_intent: crate::app::launch::LaunchIntent) -> Result<()> {
         update: RefCell::new(update::State::default()),
     });
 
-    // IPC listener: forwarded "new-window" requests arrive on the listener
-    // thread, but open_window() must run on the Slint UI thread — and
+    // IPC listener: forwarded requests arrive on the listener thread, but
+    // open_window() / open_urls_in_app() must run on the Slint UI thread — and
     // AppCore holds Rc state, so it cannot be captured by the
     // invoke_from_event_loop closure. The closure therefore captures nothing
     // and fetches the core from a UI-thread-local set just before the event
@@ -307,49 +318,61 @@ pub fn run(_intent: crate::app::launch::LaunchIntent) -> Result<()> {
     if let Some(crate::app::single_instance::Instance::Primary { listen }) = instance {
         std::thread::spawn(move || {
             listen.spawn(move |msg| {
-                if msg == "new-window" {
-                    tracing::info!("single-instance: new-window request received");
-                    // invoke_from_event_loop fails forever once the event
-                    // loop is gone (app quitting) — retry only briefly so
-                    // this listener callback cannot spin indefinitely.
-                    let deadline =
-                        std::time::Instant::now() + std::time::Duration::from_secs(10);
-                    while slint::invoke_from_event_loop(|| {
+                let Some(cmd) = crate::app::single_instance::IpcCommand::decode_line(&msg) else {
+                    tracing::warn!("single-instance: ignoring unrecognized IPC command");
+                    return;
+                };
+                let deadline =
+                    std::time::Instant::now() + std::time::Duration::from_secs(10);
+                loop {
+                    let cmd_for_ui = cmd.clone();
+                    let sent = slint::invoke_from_event_loop(move || {
                         NEW_WINDOW_CORE.with(|c| {
-                            if let Some(core) = c.borrow().clone() {
-                                match open_window(core.clone(), true, None) {
-                                    Ok(window_id) => {
-                                        // The request came from an OS entry
-                                        // point while we may be in the
-                                        // background — bring the new window
-                                        // to the front (best effort).
-                                        if let Some(st) =
-                                            core.window_states.borrow().get(&window_id)
-                                        {
-                                            if let Some(w) = st.weak.upgrade() {
-                                                raise_to_front(&w);
+                            let Some(core) = c.borrow().clone() else {
+                                return;
+                            };
+                            match cmd_for_ui {
+                                crate::app::single_instance::IpcCommand::NewWindow => {
+                                    tracing::info!("single-instance: new-window request received");
+                                    match open_window(core.clone(), true, None) {
+                                        Ok(window_id) => {
+                                            if let Some(st) =
+                                                core.window_states.borrow().get(&window_id)
+                                            {
+                                                if let Some(w) = st.weak.upgrade() {
+                                                    raise_to_front(&w);
+                                                }
                                             }
                                         }
+                                        Err(e) => {
+                                            tracing::warn!("failed to open forwarded window: {e:#}")
+                                        }
                                     }
-                                    Err(e) => {
-                                        tracing::warn!("failed to open forwarded window: {e:#}")
-                                    }
+                                }
+                                crate::app::single_instance::IpcCommand::OpenUrls {
+                                    urls,
+                                    new_window,
+                                } => {
+                                    tracing::info!(
+                                        count = urls.len(),
+                                        new_window,
+                                        "single-instance: open-urls request received"
+                                    );
+                                    open_urls_in_app(&core, urls, new_window);
                                 }
                             }
                         });
-                    })
-                    .is_err()
-                    {
-                        if std::time::Instant::now() >= deadline {
-                            tracing::warn!(
-                                "single-instance: event loop unreachable, dropping new-window request"
-                            );
-                            break;
-                        }
-                        // The event loop provider appears after startup begins;
-                        // retry instead of dropping an explicit user action.
-                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    });
+                    if sent.is_ok() {
+                        break;
                     }
+                    if std::time::Instant::now() >= deadline {
+                        tracing::warn!(
+                            "single-instance: event loop unreachable, dropping IPC request"
+                        );
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
                 }
             });
         });
@@ -370,6 +393,9 @@ pub fn run(_intent: crate::app::launch::LaunchIntent) -> Result<()> {
         tracing::warn!("failed to set the Wayland app id / X11 WM_CLASS: {err}");
     }
 
+    #[cfg(target_os = "macos")]
+    url_event_mac::install();
+
     // Taskbar jump list ("新建窗口") on Windows: register before the first
     // window shows so the entry is available immediately. Failure is
     // warn-only and never blocks startup.
@@ -379,13 +405,27 @@ pub fn run(_intent: crate::app::launch::LaunchIntent) -> Result<()> {
     #[cfg(windows)]
     crate::update::windows::cleanup_stale_downloads();
     crate::update::inplace::cleanup_after_update();
-    open_window(core.clone(), false, None)?;
+    let first_window_id = open_window(core.clone(), false, None)?;
     let tray_timer = tray::install(core.clone());
 
     // Publish the core to the UI thread so the IPC listener's
     // invoke_from_event_loop closures can open windows without capturing the
     // non-Send Rc<AppCore> (see the listener above).
     NEW_WINDOW_CORE.with(|c| *c.borrow_mut() = Some(core.clone()));
+
+    if !intent.open_urls.is_empty() {
+        open_urls_in_window(&core, first_window_id, intent.open_urls);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let pending: Vec<crate::app::launch::LaunchUrl> = url_event_mac::take_pending()
+            .into_iter()
+            .map(|url| crate::app::launch::LaunchUrl { url, key_path: None })
+            .collect();
+        if !pending.is_empty() {
+            open_urls_in_window(&core, first_window_id, pending);
+        }
+    }
 
     // Global loop: window.run() returns when *its* window closes, which is
     // wrong once several windows share the loop.
@@ -402,6 +442,8 @@ pub fn run(_intent: crate::app::launch::LaunchIntent) -> Result<()> {
     // too: propagating with `?` would hand the runtime to the TLS destructor
     // chain, where a wedged blocking thread could hang the process forever.
     update::cleanup(&core);
+    #[cfg(target_os = "macos")]
+    url_event_mac::clear();
     NEW_WINDOW_CORE.with(|c| *c.borrow_mut() = None);
     tray::clear();
     drop(tray_timer);

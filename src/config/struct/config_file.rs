@@ -485,6 +485,12 @@ pub struct ConfigFile {
     /// layout.
     #[serde(default)]
     pub dock_stacks: Vec<DockEdgeSer>,
+    /// Backups of prior OS protocol handlers (xshell/ssh/telnet/sftp) captured
+    /// before MeatShell took over, so disabling restores the user's previous
+    /// handler cleanly.
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub protocol_handler_backups:
+        std::collections::HashMap<String, crate::protocol::ProtocolHandlerBackup>,
 }
 
 /// Portable export file (issue #46): sessions with everything in plaintext
