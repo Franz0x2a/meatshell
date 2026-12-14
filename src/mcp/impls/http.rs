@@ -15,7 +15,7 @@ use futures::StreamExt;
 use rmcp::{
     model::{
         CallToolRequestParams, CallToolResult, ContentBlock, Implementation, ListToolsResult,
-        PaginatedRequestParams, ServerCapabilities, ServerInfo,
+        PaginatedRequestParams, ProgressNotificationParam, ServerCapabilities, ServerInfo,
     },
     service::RequestContext,
     transport::streamable_http_server::{
@@ -24,6 +24,8 @@ use rmcp::{
     },
     ErrorData, RoleServer, ServerHandler,
 };
+use crate::automation::{AutomationRuntime, CallContext, Frontend};
+use crate::ssh::ProgressCallback;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{collections::HashMap, net::SocketAddr, path::Path, sync::Arc, time::Duration};
@@ -59,12 +61,15 @@ impl Drop for SessionOwner {
 }
 #[derive(Clone)]
 struct SessionCancellation(CancellationToken);
+#[derive(Clone)]
+struct SessionId(String);
 struct Boundary {
     oauth: OAuth,
     origins: Vec<String>,
     owners: Mutex<HashMap<String, SessionOwner>>,
     initialize_lock: Mutex<()>,
     sessions: Arc<LocalSessionManager>,
+    runtime: Arc<AutomationRuntime>,
     requests: Semaphore,
     streams: Arc<Semaphore>,
 }
@@ -74,6 +79,7 @@ struct HttpTools {
     allow_config_import: bool,
     scope: String,
     calls: Arc<Semaphore>,
+    runtime: Arc<AutomationRuntime>,
 }
 
 // Preserve provider-specific descriptor fields that rmcp 2.2's typed Tool
@@ -129,11 +135,17 @@ impl ServerHandler for HttpTools {
             let read_only = matches!(
                 tool["name"].as_str(),
                 Some(
-                    "list_sessions" | "get_session" | "list_remote_files" | "read_remote_text_file"
+                    "list_sessions"
+                        | "get_session"
+                        | "list_audit_log"
+                        | "list_remote_files"
+                        | "read_remote_text_file"
+                        | "get_command_output"
+                        | "list_commands"
                 )
             );
             if tool.get("annotations").is_none() {
-                tool["annotations"] = json!({"readOnlyHint": read_only, "destructiveHint": !read_only, "idempotentHint": read_only, "openWorldHint": !matches!(tool["name"].as_str(), Some("list_sessions" | "get_session"))});
+                tool["annotations"] = json!({"readOnlyHint": read_only, "destructiveHint": !read_only, "idempotentHint": read_only, "openWorldHint": !matches!(tool["name"].as_str(), Some("list_sessions" | "get_session" | "list_audit_log" | "get_command_output" | "list_commands"))});
             }
             tool["_meta"] =
                 json!({"securitySchemes": [{"type": "oauth2", "scopes": [self.scope]}]});
@@ -162,6 +174,11 @@ impl ServerHandler for HttpTools {
             .get::<axum::http::request::Parts>()
             .and_then(|parts| parts.extensions.get::<SessionCancellation>())
             .ok_or_else(|| ErrorData::invalid_request("session context missing", None))?;
+        let session_id = context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|parts| parts.extensions.get::<SessionId>())
+            .map(|id| id.0.clone());
         let remaining = oauth::remaining(principal.expires_at);
         if remaining.is_zero() {
             return Err(ErrorData::invalid_request("access token expired", None));
@@ -172,12 +189,32 @@ impl ServerHandler for HttpTools {
             .try_acquire_owned()
             .map_err(|_| ErrorData::internal_error("server busy; retry later", None))?;
         let args = Value::Object(request.arguments.unwrap_or_default());
+        let progress = context.meta.get_progress_token().map(|token| {
+            let peer = context.peer.clone();
+            Arc::new(move |step: u64, message: String| {
+                let peer = peer.clone();
+                let param =
+                    ProgressNotificationParam::new(token.clone(), step as f64).with_message(message);
+                tokio::spawn(async move {
+                    let _ = peer.notify_progress(param).await;
+                });
+            }) as ProgressCallback
+        });
+        let ctx = CallContext {
+            frontend: Frontend::Mcp {
+                allow_config_import: self.allow_config_import,
+            },
+            runtime: Some(self.runtime.clone()),
+            owner: session_id,
+            session_cancel: Some(session_cancel.0.clone()),
+            progress,
+        };
         let result = tokio::select! {
             biased;
             _ = context.ct.cancelled() => return Err(ErrorData::internal_error("request cancelled", None)),
             _ = session_cancel.0.cancelled() => return Err(ErrorData::internal_error("session closed", None)),
             _ = tokio::time::sleep(remaining) => return Err(ErrorData::internal_error("request deadline or access token expiry reached", None)),
-            result = super::tools::call_mcp(&request.name, &args, self.allow_config_import) => result,
+            result = super::tools::call_mcp(&request.name, &args, ctx) => result,
         };
         Ok(match result {
             Ok(value) => CallToolResult::structured(value),
@@ -352,6 +389,9 @@ async fn guard(State(state): State<Arc<Boundary>>, request: Request, next: Next)
     if let Some(cancel) = session_cancel {
         parts.extensions.insert(cancel);
     }
+    if let Some(ref session_id) = session {
+        parts.extensions.insert(SessionId(session_id.clone()));
+    }
     // Do not propagate bearer tokens into the SDK's request context/debug view.
     parts.headers.remove(header::AUTHORIZATION);
     let request = Request::from_parts(parts, Body::from(body));
@@ -378,6 +418,7 @@ async fn guard(State(state): State<Arc<Boundary>>, request: Request, next: Next)
     } else if method == Method::DELETE && response.status().is_success() {
         if let Some(session) = session {
             state.owners.lock().await.remove(&session);
+            state.runtime.close_owner(&session).await;
         }
     }
     response
@@ -421,7 +462,13 @@ async fn cleanup(state: &Boundary, all: bool) {
             let _ = tokio::time::timeout(Duration::from_secs(2), state.sessions.close_session(&id))
                 .await;
             state.owners.lock().await.remove(id.as_ref());
+            state.runtime.close_owner(id.as_ref()).await;
         }
+    }
+    if all {
+        state.runtime.shutdown().await;
+    } else {
+        state.runtime.evict_expired().await;
     }
 }
 
@@ -459,10 +506,11 @@ pub(super) fn run(path: &str, allow_config_import: bool) -> Result<()> {
         let mut manager = LocalSessionManager::default();
         manager.session_config.completed_cache_ttl = Duration::ZERO;
         let sessions = Arc::new(manager);
+        let automation_runtime = AutomationRuntime::new();
         let state = Arc::new(Boundary { oauth, origins: config.allowed_origins, owners: Mutex::new(HashMap::new()),
-            initialize_lock: Mutex::new(()), sessions: sessions.clone(), requests: Semaphore::new(32), streams: Arc::new(Semaphore::new(16)) });
+            initialize_lock: Mutex::new(()), sessions: sessions.clone(), runtime: automation_runtime.clone(), requests: Semaphore::new(32), streams: Arc::new(Semaphore::new(16)) });
         let shutdown = CancellationToken::new();
-        let tools = HttpTools { allow_config_import, scope: state.oauth.config.required_scope.clone(), calls: Arc::new(Semaphore::new(16)) };
+        let tools = HttpTools { allow_config_import, scope: state.oauth.config.required_scope.clone(), calls: Arc::new(Semaphore::new(16)), runtime: automation_runtime };
         let service = StreamableHttpService::new(move || Ok(HttpService(tools.clone())), sessions,
             StreamableHttpServerConfig::default().with_allowed_hosts([public_authority, config.bind.to_string()])
                 .with_cancellation_token(shutdown.child_token()));

@@ -69,23 +69,69 @@ fn base_definitions() -> Value {
         },
         {
             "name": "run_command",
-            "description": "Execute one non-interactive command on a saved SSH session. Requires the MCP saved-credentials and arbitrary-command permissions. Input is closed after `stdin`, so a prompt (for example a package manager's Y/n) reads the supplied answer or end of input instead of hanging. `sudo` / `run_as` additionally require the MCP sudo permission; the session's saved password is piped to sudo on stdin and never appears in the command line or the result. Exit status 125 means `cwd` could not be entered; 126 means sudo rejected the saved password (sudo's own message follows on stderr); 127 with `sudo executable not found on remote host` means the host has no sudo. Every call is recorded in MeatShell's audit log (see list_audit_log).",
+            "description": "Execute a non-interactive command on a saved SSH session. For long-running commands, set wait_seconds (e.g. 15-30) or background=true so the command continues asynchronously and returns a job_id instead of timing out; poll output with get_command_output and stop with cancel_command. Reuses authenticated SSH connections across calls. Requires the MCP saved-credentials and arbitrary-command permissions. Input is closed after `stdin`, so a prompt (for example a package manager's Y/n) reads the supplied answer or end of input instead of hanging. `sudo` / `run_as` additionally require the MCP sudo permission; the session's saved password is piped to sudo on stdin and never appears in the command line or the result. Exit status 125 means `cwd` could not be entered; 126 means sudo rejected the saved password (sudo's own message follows on stderr); 127 with `sudo executable not found on remote host` means the host has no sudo. Every call is recorded in MeatShell's audit log (see list_audit_log).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "session_id": { "type": "string", "description": "Stable session id returned by list_sessions." },
                     "command": { "type": "string", "minLength": 1 },
-                    "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 300, "default": 30 },
+                    "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 300, "default": 30, "description": "Timeout in seconds for synchronous execution (default 30, max 300). Partial stdout/stderr collected before timeout are preserved." },
                     "max_output_bytes": { "type": "integer", "minimum": 1024, "maximum": 4194304, "default": 1048576 },
                     "cwd": { "type": "string", "minLength": 1, "description": "Remote working directory to run the command in." },
                     "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Environment variables for the command, as NAME: value. Values are visible in the remote host's process list while the command starts, so do not pass secrets here." },
                     "stdin": { "type": "string", "maxLength": 65536, "description": "Text written to the command's standard input before it is closed, e.g. \"y\\n\" to confirm a prompt." },
                     "sudo": { "type": "boolean", "default": false, "description": "Run the command with sudo as root (or as run_as). Requires the MCP sudo permission." },
-                    "run_as": { "type": "string", "minLength": 1, "description": "Run the command as this account through sudo, e.g. postgres. Implies sudo." }
+                    "run_as": { "type": "string", "minLength": 1, "description": "Run the command as this account through sudo, e.g. postgres. Implies sudo." },
+                    "background": { "type": "boolean", "default": false, "description": "Start the command asynchronously in the background and return a job_id immediately instead of waiting for completion." },
+                    "wait_seconds": { "type": "integer", "minimum": 0, "maximum": 300, "description": "Wait up to this many seconds for completion; if still running, keep the command running in the background and return a job_id with output collected so far." },
+                    "max_duration_seconds": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 1800, "description": "Maximum lifetime in seconds for a background command before it is terminated (applies when background=true or wait_seconds is set)." }
                 },
                 "required": ["session_id", "command"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "get_command_output",
+            "description": "Read status and incremental stdout/stderr from a background command started by run_command. Supports optional short long-polling via wait_seconds so callers can monitor long commands without hitting tool timeouts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": { "type": "string", "minLength": 1, "description": "Background command job id returned by run_command." },
+                    "stdout_offset": { "type": "integer", "minimum": 0, "default": 0, "description": "Byte offset into captured stdout (pass next_stdout_offset from the previous response for incremental reads)." },
+                    "stderr_offset": { "type": "integer", "minimum": 0, "default": 0, "description": "Byte offset into captured stderr (pass next_stderr_offset from the previous response for incremental reads)." },
+                    "wait_seconds": { "type": "integer", "minimum": 0, "maximum": 60, "default": 0, "description": "Optional wait (in seconds) for new output or command completion before returning." },
+                    "max_bytes": { "type": "integer", "minimum": 1024, "maximum": 1048576, "default": 262144, "description": "Maximum bytes per stream (stdout/stderr) to return in this response." }
+                },
+                "required": ["job_id"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        },
+        {
+            "name": "cancel_command",
+            "description": "Stop a running background command started by run_command by sending an SSH signal and closing its exec channel.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": { "type": "string", "minLength": 1, "description": "Background command job id returned by run_command." },
+                    "signal": { "type": "string", "enum": ["TERM", "INT", "KILL", "HUP"], "default": "TERM", "description": "SSH signal to send before closing the command channel." }
+                },
+                "required": ["job_id"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": true }
+        },
+        {
+            "name": "list_commands",
+            "description": "List running and recently finished background commands started by run_command in the current MCP session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "status": { "type": "string", "enum": ["all", "running", "finished"], "default": "all", "description": "Filter commands by execution state." }
+                },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         },
         {
             "name": "list_remote_files",
@@ -166,16 +212,9 @@ fn base_definitions() -> Value {
 pub(super) async fn call_mcp(
     name: &str,
     arguments: &Value,
-    allow_config_import: bool,
+    ctx: crate::automation::CallContext,
 ) -> Result<Value> {
-    crate::automation::call(
-        name,
-        arguments,
-        crate::automation::Frontend::Mcp {
-            allow_config_import,
-        },
-    )
-    .await
+    crate::automation::call_with_context(name, arguments, ctx).await
 }
 
 #[cfg(test)]
@@ -204,7 +243,16 @@ mod tests {
     fn sample(key: &str, property: &Value) -> Value {
         match property["type"].as_str().unwrap() {
             "string" if crate::automation::SESSION_ID_KEYS.contains(&key) => json!(ID),
-            "string" => json!(format!("sample-{key}")),
+            "string" => property
+                .get("default")
+                .or_else(|| {
+                    property
+                        .get("enum")
+                        .and_then(Value::as_array)
+                        .and_then(|values| values.first())
+                })
+                .cloned()
+                .unwrap_or_else(|| json!(format!("sample-{key}"))),
             "integer" => property
                 .get("default")
                 .or_else(|| property.get("minimum"))

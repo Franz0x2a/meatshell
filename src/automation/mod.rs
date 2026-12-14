@@ -7,6 +7,8 @@
 mod audit;
 #[path = "impls/command_context.rs"]
 mod command_context;
+#[path = "impls/jobs.rs"]
+mod jobs;
 #[path = "impls/sftp.rs"]
 mod sftp;
 #[path = "struct/mod.rs"]
@@ -14,7 +16,8 @@ mod structs;
 #[path = "impls/tools.rs"]
 mod tools;
 
-pub(crate) use structs::Frontend;
-pub(crate) use tools::call;
+pub(crate) use jobs::AutomationRuntime;
+pub(crate) use structs::{CallContext, Frontend};
+pub(crate) use tools::{call, call_with_context};
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use tools::{validate_arguments, SESSION_ID_KEYS};

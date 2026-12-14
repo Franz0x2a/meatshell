@@ -6,7 +6,13 @@ pub(crate) mod agent;
 mod connection;
 #[path = "impls/cwd.rs"]
 mod cwd;
-pub(crate) use connection::{with_automation_cancellation, inherit_automation_cancellation, disconnect_ssh, network_stage, HandshakeHandler, HostKeyWait};
+#[path = "impls/pool.rs"]
+mod pool;
+pub(crate) use connection::{
+    disconnect_ssh, inherit_automation_cancellation, network_stage, with_automation_cancellation,
+    HandshakeHandler, HostKeyWait,
+};
+pub(crate) use pool::SshPool;
 #[path = "impls/known_hosts.rs"]
 pub(crate) mod known_hosts;
 #[path = "impls/ppk.rs"]

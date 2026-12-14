@@ -19,14 +19,45 @@ use tokio::sync::watch;
 // opened by a spawned SFTP worker. Unlike the handshake guard this remains
 // armed after authentication, so cancellation interrupts stalled writes/rekeys.
 #[derive(Default)]
-struct TransportGroup { cancelled: bool, streams: Vec<Weak<CancelState>> }
+struct TransportGroup {
+    cancelled: bool,
+    streams: Vec<Weak<CancelState>>,
+}
 tokio::task_local! { static AUTOMATION_TRANSPORTS: Arc<Mutex<TransportGroup>>; }
+
+fn cancel_group(group: &Arc<Mutex<TransportGroup>>) {
+    let mut group = group.lock().unwrap_or_else(|e| e.into_inner());
+    group.cancelled = true;
+    for state in group.streams.iter().filter_map(Weak::upgrade) {
+        state.cancel();
+    }
+}
+
 struct CancelGroupOnDrop(Arc<Mutex<TransportGroup>>);
 impl Drop for CancelGroupOnDrop {
     fn drop(&mut self) {
-        let mut group = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        group.cancelled = true;
-        for state in group.streams.iter().filter_map(Weak::upgrade) { state.cancel(); }
+        cancel_group(&self.0);
+    }
+}
+
+/// Owns a transport cancellation group whose lifetime can be transferred
+/// (e.g. into a pooled SSH connection). While the connecting future is still
+/// running, dropping it cancels every opened stream immediately; once the
+/// future succeeds, the caller owns the guard and keeps the streams alive
+/// until the guard itself is dropped or cancelled.
+pub(crate) struct OwnedTransportGroup(Option<Arc<Mutex<TransportGroup>>>);
+
+impl OwnedTransportGroup {
+    pub(crate) fn cancel_now(&mut self) {
+        if let Some(group) = self.0.take() {
+            cancel_group(&group);
+        }
+    }
+}
+
+impl Drop for OwnedTransportGroup {
+    fn drop(&mut self) {
+        self.cancel_now();
     }
 }
 
@@ -34,6 +65,19 @@ pub(crate) async fn with_automation_cancellation<F: Future>(future: F) -> F::Out
     let group = Arc::new(Mutex::new(TransportGroup::default()));
     let _guard = CancelGroupOnDrop(group.clone());
     AUTOMATION_TRANSPORTS.scope(group, future).await
+}
+
+/// Run `future` inside a fresh, self-owned transport cancellation group
+/// (shadowing any outer `AUTOMATION_TRANSPORTS` scope). If `future` is dropped
+/// before completion, all opened streams are cancelled immediately; otherwise
+/// ownership of the cancellation guard is returned to the caller.
+pub(crate) async fn with_owned_transports<F: Future>(
+    future: F,
+) -> (F::Output, OwnedTransportGroup) {
+    let group = Arc::new(Mutex::new(TransportGroup::default()));
+    let guard = OwnedTransportGroup(Some(group.clone()));
+    let output = AUTOMATION_TRANSPORTS.scope(group, future).await;
+    (output, guard)
 }
 
 // Capture the task-local context before spawning; task locals do not inherit
@@ -71,6 +115,26 @@ pub(crate) async fn disconnect_ssh<H: Handler>(handle: &Handle<H>, reason: &str)
         Duration::from_secs(1),
         handle.disconnect(russh::Disconnect::ByApplication, reason, ""),
     )
+    .await;
+}
+
+/// Disconnect a target handle and its jump-host chain within a single 1-second
+/// budget so a stalled transport never delays returning a known command result.
+pub(crate) async fn disconnect_route<H: Handler>(
+    handle: &Handle<H>,
+    jump_handles: &[Handle<H>],
+    reason: &str,
+) {
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        let _ = handle
+            .disconnect(russh::Disconnect::ByApplication, reason, "")
+            .await;
+        for jump in jump_handles.iter().rev() {
+            let _ = jump
+                .disconnect(russh::Disconnect::ByApplication, reason, "")
+                .await;
+        }
+    })
     .await;
 }
 
@@ -410,5 +474,25 @@ mod automation_cancellation_tests {
             })
         }).await;
         assert!(child.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn owned_transports_outlive_outer_scope_until_guard_drops() {
+        let ((mut stream, mut peer), guard) = with_automation_cancellation(async {
+            with_owned_transports(async {
+                let (transport, peer) = tokio::io::duplex(64);
+                let (stream, mut handshake_guard) = CancelStream::new(transport);
+                handshake_guard.0 = None;
+                (stream, peer)
+            })
+            .await
+        })
+        .await;
+        // Outer automation scope ended, yet the owned stream stays usable.
+        peer.write_all(b"ok").await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), b'o');
+        // Dropping the owned guard immediately aborts the stream.
+        drop(guard);
+        assert!(stream.read_u8().await.is_err());
     }
 }

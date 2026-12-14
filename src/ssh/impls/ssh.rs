@@ -30,8 +30,10 @@ use x11rb_protocol::parse_display::ParsedDisplay;
 use x11rb_protocol::xauth::Family;
 
 use super::connection::{
-    connect_ssh_stream, disconnect_ssh, network_stage, HandshakeHandler, HostKeyWait,
+    connect_ssh_stream, disconnect_route, disconnect_ssh, network_stage, HandshakeHandler,
+    HostKeyWait,
 };
+use super::pool::SshPool;
 use super::cwd::CwdTracker;
 use super::structs::*;
 
@@ -1716,6 +1718,12 @@ fn keepalive_params(enabled: bool, interval_secs: u32, max_missed: u32) -> (Opti
     (Some(interval), (max_missed.clamp(lo, hi) - 1) as usize)
 }
 
+/// Snapshot of the packed process-wide keepalive setting, used by the SSH
+/// connection pool to invalidate cached connections when keepalive settings change.
+pub(super) fn keepalive_snapshot() -> u64 {
+    KEEPALIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Apply the current keepalive setting to a client config. Every SSH
 /// connection MeatShell opens (terminal, SFTP, jump hosts) goes through here.
 pub fn apply_keepalive(config: &mut client::Config) {
@@ -1795,6 +1803,88 @@ pub async fn test_session_auth(
     result
 }
 
+/// Progress callback invoked periodically during long-running SSH automation calls.
+pub(crate) type ProgressCallback = Arc<dyn Fn(u64, String) + Send + Sync>;
+
+/// An authenticated SSH handle together with its jump-host chain.
+pub(super) struct AuthenticatedRoute {
+    handle: Handle<ClientHandler>,
+    jump_handles: Vec<Handle<ClientHandler>>,
+    _remote_forwards: RemoteForwardMap,
+    _x11_state: X11RuntimeState,
+}
+
+impl AuthenticatedRoute {
+    pub(super) fn is_closed(&self) -> bool {
+        self.handle.is_closed() || self.jump_handles.iter().any(Handle::is_closed)
+    }
+
+    pub(super) async fn open_session_channel(&self) -> Result<Channel<Msg>> {
+        network_stage("open command channel", self.handle.channel_open_session()).await
+    }
+
+    pub(super) async fn disconnect(&self, reason: &str) {
+        disconnect_route(&self.handle, &self.jump_handles, reason).await;
+    }
+}
+
+/// Connect and authenticate a non-interactive SSH route (including proxy and
+/// jump hops) through the same host-key and authentication path as the GUI.
+pub(super) async fn connect_authenticated_route(
+    session: &Session,
+    jump: &[Session],
+) -> Result<AuthenticatedRoute> {
+    let (events, event_rx) = mpsc::unbounded_channel();
+    drop(event_rx);
+    let config = ssh_client_config();
+    let (mut handle, mut jump_handles, mut remote_forwards, mut x11_state) =
+        connect_ssh(session, jump, config.clone(), &events).await?;
+
+    match authenticate_session(
+        &mut handle,
+        &mut jump_handles,
+        &mut remote_forwards,
+        &mut x11_state,
+        session,
+        jump,
+        config,
+        &events,
+    )
+    .await?
+    {
+        AuthResult::Success => Ok(AuthenticatedRoute {
+            handle,
+            jump_handles,
+            _remote_forwards: remote_forwards,
+            _x11_state: x11_state,
+        }),
+        AuthResult::Cancelled => Err(anyhow!("login cancelled")),
+        AuthResult::Failed => Err(anyhow!("authentication failed")),
+    }
+}
+
+/// Write optional `stdin` bytes to an exec channel and always close input (#614)
+/// so interactive prompts read either the supplied input or EOF instead of hanging.
+pub(crate) async fn send_exec_stdin(channel: &Channel<Msg>, stdin: &[u8]) -> Result<()> {
+    if !stdin.is_empty() {
+        network_stage("write command input", channel.data(stdin)).await?;
+    }
+    network_stage("close command input", channel.eof()).await?;
+    Ok(())
+}
+
+/// Best-effort bounded shutdown of an exec channel (optional signal + EOF + close).
+pub(crate) async fn close_exec_channel(channel: &Channel<Msg>, signal: Option<russh::Sig>) {
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+        if let Some(sig) = signal {
+            let _ = channel.signal(sig).await;
+        }
+        let _ = channel.eof().await;
+        let _ = channel.close().await;
+    })
+    .await;
+}
+
 /// Result of a non-interactive SSH command used by automation frontends.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct CommandExecution {
@@ -1815,6 +1905,7 @@ pub struct CommandExecution {
 /// `stdin` is written to the command and then closed (#614): a prompt such as
 /// a package manager's `Y/n` reads the answer the caller supplied, or end of
 /// input, instead of waiting until the timeout.
+#[allow(dead_code)]
 pub async fn execute_command(
     session: Session,
     jump: Vec<Session>,
@@ -1823,118 +1914,170 @@ pub async fn execute_command(
     timeout: std::time::Duration,
     max_output_bytes: usize,
 ) -> Result<CommandExecution> {
-    // A hop which accepts TCP but never completes SSH must not bypass the
-    // caller's timeout. Bound the entire route, authentication and command.
-    match tokio::time::timeout(timeout, execute_command_inner(
-        session, jump, command, stdin, timeout, max_output_bytes,
-    )).await {
-        Ok(result) => result,
-        Err(_) => Ok(CommandExecution {
-            stdout: String::new(), stderr: String::new(), exit_code: None,
-            timed_out: true, truncated: false,
-        }),
-    }
+    execute_command_with_options(
+        session,
+        jump,
+        command,
+        stdin,
+        timeout,
+        max_output_bytes,
+        None,
+        None,
+        None,
+    )
+    .await
 }
 
-async fn execute_command_inner(
+/// Execute one non-interactive SSH command, optionally reusing a pooled SSH
+/// connection and emitting periodic progress heartbeats. Partial `stdout` /
+/// `stderr` collected before `timeout` are preserved in the returned result.
+pub(crate) async fn execute_command_with_options(
     session: Session,
     jump: Vec<Session>,
     command: &str,
     stdin: &[u8],
     timeout: std::time::Duration,
     max_output_bytes: usize,
+    pool: Option<&SshPool>,
+    owner: Option<&str>,
+    progress: Option<&ProgressCallback>,
 ) -> Result<CommandExecution> {
-    let (events, event_rx) = mpsc::unbounded_channel();
-    drop(event_rx);
-    let config = ssh_client_config();
-    let (mut handle, mut jump_handle, mut remote_forwards, mut x11_state) =
-        connect_ssh(&session, &jump, config.clone(), &events).await?;
+    let started = tokio::time::Instant::now();
+    let deadline = started + timeout;
 
-    match authenticate_session(
-        &mut handle,
-        &mut jump_handle,
-        &mut remote_forwards,
-        &mut x11_state,
-        &session,
-        &jump,
-        config,
-        &events,
-    )
-    .await?
-    {
-        AuthResult::Success => {}
-        AuthResult::Cancelled => return Err(anyhow!("login cancelled")),
-        AuthResult::Failed => return Err(anyhow!("authentication failed")),
+    let mut progress_step: u64 = 0;
+    let mut progress_tick = tokio::time::interval(std::time::Duration::from_secs(5));
+    progress_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    progress_tick.tick().await; // consume immediate zero-delay tick
+
+    enum ExecLease {
+        /// Holds an `Arc` to the pooled connection while this channel runs so
+        /// idle eviction sees `strong_count > 1`.
+        Pooled(#[allow(dead_code)] Arc<super::pool::PooledConnection>),
+        OneShot(AuthenticatedRoute),
     }
 
-    let mut channel = handle
-        .channel_open_session()
-        .await
-        .context("open command channel")?;
-    channel
-        .exec(true, command.as_bytes())
-        .await
-        .context("execute remote command")?;
-    if !stdin.is_empty() {
-        channel
-            .data(stdin)
-            .await
-            .context("write command input")?;
-    }
-    // Always close input: nothing else will ever be typed into this channel.
-    channel.eof().await.context("close command input")?;
+    // Phase 1: connect/authenticate (or reuse pooled SSH connection) + exec + stdin/EOF.
+    // A hop which accepts TCP but never completes SSH must not bypass the
+    // caller's timeout.
+    let mut open_future = Box::pin(async {
+        let (lease, channel) = if let Some(pool) = pool {
+            let (conn, channel, _reused) =
+                pool.open_exec_channel(owner, &session, &jump, command).await?;
+            (ExecLease::Pooled(conn), channel)
+        } else {
+            let route = Box::pin(connect_authenticated_route(&session, &jump)).await?;
+            let channel = route.open_session_channel().await?;
+            network_stage("execute remote command", channel.exec(true, command.as_bytes())).await?;
+            (ExecLease::OneShot(route), channel)
+        };
+        send_exec_stdin(&channel, stdin).await?;
+        Ok::<_, anyhow::Error>((lease, channel))
+    });
 
-    let collect = async {
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let mut exit_code = None;
-        let mut truncated = false;
-        while let Some(message) = channel.wait().await {
-            match message {
-                ChannelMsg::Data { data } => {
-                    append_bounded(&mut stdout, &data, max_output_bytes, &mut truncated);
+    let (lease, mut channel) = {
+        let sleep = tokio::time::sleep_until(deadline);
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                biased;
+                res = &mut open_future => match res {
+                    Ok(pair) => break pair,
+                    Err(err) => return Err(err),
+                },
+                _ = &mut sleep => {
+                    return Ok(CommandExecution {
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        exit_code: None,
+                        timed_out: true,
+                        truncated: false,
+                    });
                 }
-                ChannelMsg::ExtendedData { data, .. } => {
-                    append_bounded(&mut stderr, &data, max_output_bytes, &mut truncated);
+                _ = progress_tick.tick(), if progress.is_some() => {
+                    progress_step += 1;
+                    if let Some(cb) = progress {
+                        cb(
+                            progress_step,
+                            format!("connecting ({}s elapsed)", started.elapsed().as_secs()),
+                        );
+                    }
                 }
-                ChannelMsg::ExitStatus { exit_status } => {
-                    exit_code = Some(exit_status);
-                }
-                ChannelMsg::Close => break,
-                _ => {}
             }
         }
-        CommandExecution {
-            stdout: String::from_utf8_lossy(&stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&stderr).into_owned(),
-            exit_code,
-            timed_out: false,
-            truncated,
-        }
     };
 
-    let result = match tokio::time::timeout(timeout, collect).await {
-        Ok(result) => result,
-        Err(_) => CommandExecution {
-            stdout: String::new(),
-            stderr: String::new(),
-            exit_code: None,
-            timed_out: true,
-            truncated: false,
-        },
-    };
-    let _ = handle
-        .disconnect(Disconnect::ByApplication, "command complete", "")
-        .await;
-    for jump_handle in jump_handle.into_iter().rev() {
-        let _ = jump_handle
-            .disconnect(Disconnect::ByApplication, "command complete", "")
-            .await;
+    // Phase 2: stream output until channel closes or deadline expires.
+    // Buffers live outside the timeout so partial output survives timeouts.
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut exit_code = None;
+    let mut truncated = false;
+    let mut timed_out = false;
+
+    {
+        let sleep = tokio::time::sleep_until(deadline);
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                biased;
+                message = channel.wait() => {
+                    let Some(message) = message else { break; };
+                    match message {
+                        ChannelMsg::Data { data } => {
+                            append_bounded(&mut stdout, &data, max_output_bytes, &mut truncated);
+                        }
+                        ChannelMsg::ExtendedData { data, .. } => {
+                            append_bounded(&mut stderr, &data, max_output_bytes, &mut truncated);
+                        }
+                        ChannelMsg::ExitStatus { exit_status } => {
+                            exit_code = Some(exit_status);
+                        }
+                        ChannelMsg::Close => break,
+                        _ => {}
+                    }
+                }
+                _ = &mut sleep => {
+                    timed_out = true;
+                    break;
+                }
+                _ = progress_tick.tick(), if progress.is_some() => {
+                    progress_step += 1;
+                    if let Some(cb) = progress {
+                        cb(
+                            progress_step,
+                            format!(
+                                "running ({}s elapsed, {} bytes stdout, {} bytes stderr)",
+                                started.elapsed().as_secs(),
+                                stdout.len(),
+                                stderr.len(),
+                            ),
+                        );
+                    }
+                }
+            }
+        }
     }
-    Ok(result)
+
+    if timed_out {
+        close_exec_channel(&channel, Some(russh::Sig::TERM)).await;
+    }
+    drop(channel);
+
+    if let ExecLease::OneShot(route) = lease {
+        route.disconnect("command complete").await;
+    }
+
+    Ok(CommandExecution {
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        exit_code,
+        timed_out,
+        truncated,
+    })
 }
 
-fn append_bounded(target: &mut Vec<u8>, data: &[u8], limit: usize, truncated: &mut bool) {
+pub(crate) fn append_bounded(target: &mut Vec<u8>, data: &[u8], limit: usize, truncated: &mut bool) {
     let remaining = limit.saturating_sub(target.len());
     let take = remaining.min(data.len());
     target.extend_from_slice(&data[..take]);

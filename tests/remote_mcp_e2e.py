@@ -180,7 +180,7 @@ def main():
             assert request(listing, token(sub='mallory'), a)[0] == 403
             assert request(listing, token(exp=int(time.time())-1), a)[0] == 401
             status, _, listed = request(listing, alice, a)
-            assert status == 200 and len(listed['result']['tools']) == 9
+            assert status == 200 and len(listed['result']['tools']) == 12
             assert all(t.get('securitySchemes') == t.get('_meta', {}).get('securitySchemes') and t['securitySchemes'][0]['type'] == 'oauth2' for t in listed['result']['tools'])
             assert request(method='GET', auth=alice, session=a)[0] == 405
             print('PASS: authenticated initialize/list, OAuth tool metadata and principal session isolation')
@@ -193,6 +193,8 @@ def main():
             text = json.dumps(value)
             assert 'synthetic-not-a-real-secret' not in text and 'Fixture' in text
             _, _, value = call('run_command', dict(session_id='fixture', command='whoami'))
+            assert value['result']['isError'] and 'disabled' in json.dumps(value).lower()
+            _, _, value = call('list_commands', {})
             assert value['result']['isError'] and 'disabled' in json.dumps(value).lower()
             _, _, value = call('upload_file', dict(session_id='fixture', local_path=str(jwks), remote_directory='/tmp'))
             assert value['result']['isError']
@@ -345,6 +347,55 @@ def main():
             assert request(listing, alice, a)[0] == 404
             assert request(listing, bob, b)[0] == 200
             print('PASS: session DELETE invalidates only its owner session')
+
+            # Verify HTTP background command isolation between sessions and
+            # automatic cleanup of jobs + pooled SSH transports on session DELETE.
+            bg_node = ssh_fixture.Node('http-bg')
+            try:
+                config['sessions'][0].update(port=bg_node.port, password=ssh_fixture.PASSWORD)
+                config['mcp_use_saved_credentials'] = True
+                config['mcp_allow_commands'] = True
+                saved.write_text(json.dumps(config))
+                (profile / 'known_hosts').write_text(
+                    f'127.0.0.1:{bg_node.port} {bg_node.key.get_name()} {bg_node.key.get_base64()}\n'
+                )
+                sess_a = initialize(alice)
+                _, _, started_bg = request(
+                    dict(jsonrpc='2.0', id=90, method='tools/call', params=dict(
+                        name='run_command',
+                        arguments=dict(session_id='fixture', command='fixture', wait_seconds=5)
+                    )),
+                    alice, sess_a
+                )
+                assert not started_bg['result'].get('isError'), started_bg
+                job_id = started_bg['result']['structuredContent']['job_id']
+                assert started_bg['result']['structuredContent']['status'] == 'completed', started_bg
+                # Session b (bob) must not see alice's job_id.
+                _, _, cross = request(
+                    dict(jsonrpc='2.0', id=91, method='tools/call', params=dict(
+                        name='get_command_output',
+                        arguments=dict(job_id=job_id)
+                    )),
+                    bob, b
+                )
+                assert cross['result'].get('isError') and 'not found' in json.dumps(cross).lower(), cross
+                # Session a can list and read its own completed job.
+                _, _, own_list = request(
+                    dict(jsonrpc='2.0', id=92, method='tools/call', params=dict(
+                        name='list_commands', arguments=dict(status='finished')
+                    )),
+                    alice, sess_a
+                )
+                assert any(j['job_id'] == job_id for j in own_list['result']['structuredContent']['jobs']), own_list
+                # Deleting sess_a cleans up its jobs and pooled SSH connections.
+                assert request(auth=alice, session=sess_a, method='DELETE')[0] in (200, 202)
+                deadline = time.monotonic() + 4
+                while any(t.is_active() for t in bg_node.transports) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                assert not any(t.is_active() for t in bg_node.transports), 'deleted HTTP session left pooled SSH open'
+                print('PASS: HTTP background job isolation and pooled SSH cleanup on session DELETE')
+            finally:
+                bg_node.close()
         finally:
             process.terminate()
             try:

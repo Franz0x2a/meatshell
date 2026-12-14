@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -7,7 +8,12 @@ use crate::config::{ConfigStore, Session};
 
 use super::audit;
 use super::command_context::{self, CommandContext, Elevation};
-use super::structs::Frontend;
+use super::jobs::{
+    parse_signal, AutomationRuntime, JobStartRequest, DEFAULT_BG_MAX_DURATION_SECONDS,
+    DEFAULT_JOB_READ_BYTES, MAX_BG_DURATION_SECONDS, MAX_JOB_READ_BYTES, MAX_POLL_WAIT_SECONDS,
+    MIN_JOB_READ_BYTES,
+};
+use super::structs::{CallContext, Frontend};
 
 const DEFAULT_TIMEOUT_SECONDS: u64 = 30;
 /// Advertised default for upload_file / download_file.
@@ -27,17 +33,29 @@ const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const SESSION_ID_KEYS: &[&str] = &["session_id", "saved_session_id", "sessionId"];
 
 pub(crate) async fn call(name: &str, arguments: &Value, frontend: Frontend) -> Result<Value> {
+    call_with_context(name, arguments, CallContext::simple(frontend)).await
+}
+
+pub(crate) async fn call_with_context(
+    name: &str,
+    arguments: &Value,
+    ctx: CallContext,
+) -> Result<Value> {
+    let frontend = ctx.frontend;
     let started = std::time::Instant::now();
     let result =
-        crate::ssh::with_automation_cancellation(call_inner(name, arguments, frontend)).await;
+        crate::ssh::with_automation_cancellation(call_inner(name, arguments, ctx)).await;
     audit_call(name, arguments, frontend, &result, started.elapsed());
     result
 }
 
-/// Tools that only read MeatShell's own metadata are not audited; everything
-/// that reaches a host or changes the profile is (#614).
+/// Tools that only read MeatShell's own metadata or local job buffers are not
+/// audited; everything that reaches a host or changes the profile is (#614).
 fn audited(name: &str) -> bool {
-    !matches!(name, "list_sessions" | "get_session" | "list_audit_log")
+    !matches!(
+        name,
+        "list_sessions" | "get_session" | "list_audit_log" | "list_commands" | "get_command_output"
+    )
 }
 
 /// Append the call to the audit log. Failing to write the log never turns a
@@ -117,6 +135,19 @@ fn audit_request(name: &str, arguments: &Value, secrets: &[&str]) -> Value {
             request.insert("sudo".into(), json!(true));
             request.insert("run_as".into(), json!(text("run_as").unwrap_or("root")));
         }
+        if arguments.get("background").and_then(Value::as_bool) == Some(true) {
+            request.insert("background".into(), json!(true));
+        }
+        if let Some(wait) = arguments.get("wait_seconds").and_then(Value::as_u64) {
+            request.insert("wait_seconds".into(), json!(wait));
+        }
+    } else if name == "cancel_command" {
+        if let Some(job_id) = text("job_id") {
+            request.insert("job_id".into(), json!(job_id));
+        }
+        if let Some(signal) = text("signal") {
+            request.insert("signal".into(), json!(signal));
+        }
     }
     for key in ["path", "local_path", "remote_path", "remote_directory", "local_directory"] {
         if let Some(value) = text(key) {
@@ -132,16 +163,22 @@ fn audit_request(name: &str, arguments: &Value, secrets: &[&str]) -> Value {
     Value::Object(request)
 }
 
-async fn call_inner(name: &str, arguments: &Value, frontend: Frontend) -> Result<Value> {
+async fn call_inner(name: &str, arguments: &Value, ctx: CallContext) -> Result<Value> {
+    let frontend = ctx.frontend;
+    // Box heavy async arms so `call_inner` keeps a small stack frame even in
+    // unoptimized Windows debug builds (where the main thread stack is 1 MiB).
     match name {
         "list_sessions" => list_sessions(arguments, frontend),
         "get_session" => get_session(arguments, frontend),
         "import_sessions" => import_sessions(arguments, frontend),
-        "run_command" => run_command(arguments, frontend).await,
-        "list_remote_files" => list_remote_files(arguments, frontend).await,
-        "read_remote_text_file" => read_remote_text_file(arguments, frontend).await,
-        "upload_file" => upload_file(arguments, frontend).await,
-        "download_file" => download_file(arguments, frontend).await,
+        "run_command" => Box::pin(run_command(arguments, ctx)).await,
+        "get_command_output" => Box::pin(get_command_output(arguments, ctx)).await,
+        "cancel_command" => Box::pin(cancel_command(arguments, ctx)).await,
+        "list_commands" => Box::pin(list_commands(arguments, ctx)).await,
+        "list_remote_files" => Box::pin(list_remote_files(arguments, frontend)).await,
+        "read_remote_text_file" => Box::pin(read_remote_text_file(arguments, frontend)).await,
+        "upload_file" => Box::pin(upload_file(arguments, frontend)).await,
+        "download_file" => Box::pin(download_file(arguments, frontend)).await,
         "list_audit_log" => list_audit_log(arguments, frontend),
         _ => Err(anyhow!("unknown tool: {name}")),
     }
@@ -156,6 +193,9 @@ pub(crate) fn validate_arguments(name: &str, arguments: &Value) -> Result<()> {
         "get_session" => session_id_arg(arguments).map(drop),
         "import_sessions" => import_args(arguments).map(drop),
         "run_command" => run_command_args(arguments).map(drop),
+        "get_command_output" => get_command_output_args(arguments).map(drop),
+        "cancel_command" => cancel_command_args(arguments).map(drop),
+        "list_commands" => list_commands_args(arguments).map(drop),
         "list_remote_files" => list_remote_files_args(arguments).map(drop),
         "read_remote_text_file" => read_remote_text_file_args(arguments).map(drop),
         "upload_file" => upload_args(arguments).map(drop),
@@ -209,16 +249,23 @@ struct RunCommandArgs<'a> {
     stdin: Option<&'a str>,
     /// Some(user) when sudo was asked for; "root" unless run_as names one.
     run_as: Option<&'a str>,
+    background: bool,
+    wait_seconds: Option<Duration>,
+    max_duration: Duration,
 }
 
 fn run_command_args(arguments: &Value) -> Result<RunCommandArgs<'_>> {
     let session_id = session_id_arg(arguments)?;
     let command = required_nonempty_string(arguments, "command")?;
-    let timeout = timeout_arg(arguments, DEFAULT_TIMEOUT_SECONDS)?;
+    let explicit_timeout = optional_u64(arguments, "timeout_seconds")?;
+    let timeout = Duration::from_secs(
+        explicit_timeout
+            .unwrap_or(DEFAULT_TIMEOUT_SECONDS)
+            .clamp(1, MAX_TIMEOUT_SECONDS),
+    );
     let max_output_bytes = optional_u64(arguments, "max_output_bytes")?
         .unwrap_or(DEFAULT_MAX_OUTPUT_BYTES as u64)
-        .clamp(MIN_OUTPUT_BYTES as u64, MAX_OUTPUT_BYTES as u64)
-        as usize;
+        .clamp(MIN_OUTPUT_BYTES as u64, MAX_OUTPUT_BYTES as u64) as usize;
 
     let cwd = optional_string(arguments, "cwd")?;
     if let Some(cwd) = cwd {
@@ -270,6 +317,17 @@ fn run_command_args(arguments: &Value) -> Result<RunCommandArgs<'_>> {
         (true, None) => Some("root"),
         (false, None) => None,
     };
+
+    let background = optional_bool(arguments, "background")?.unwrap_or(false);
+    let wait_seconds = optional_u64(arguments, "wait_seconds")?
+        .map(|seconds| Duration::from_secs(seconds.min(MAX_TIMEOUT_SECONDS)));
+    let max_duration = match optional_u64(arguments, "max_duration_seconds")? {
+        Some(seconds) => Duration::from_secs(seconds.clamp(1, MAX_BG_DURATION_SECONDS)),
+        None => match explicit_timeout {
+            Some(_) => timeout,
+            None => Duration::from_secs(DEFAULT_BG_MAX_DURATION_SECONDS),
+        },
+    };
     Ok(RunCommandArgs {
         session_id,
         command,
@@ -279,6 +337,9 @@ fn run_command_args(arguments: &Value) -> Result<RunCommandArgs<'_>> {
         env,
         stdin,
         run_as,
+        background,
+        wait_seconds,
+        max_duration,
     })
 }
 
@@ -299,6 +360,63 @@ fn audit_filter_args(arguments: &Value) -> Result<AuditFilterArgs<'_>> {
             limit,
         },
     })
+}
+
+#[derive(Debug, PartialEq)]
+struct GetCommandOutputArgs<'a> {
+    job_id: &'a str,
+    stdout_offset: usize,
+    stderr_offset: usize,
+    wait: Duration,
+    max_bytes: usize,
+}
+
+fn get_command_output_args(arguments: &Value) -> Result<GetCommandOutputArgs<'_>> {
+    let job_id = required_nonempty_string(arguments, "job_id")?;
+    let stdout_offset = optional_u64(arguments, "stdout_offset")?.unwrap_or(0) as usize;
+    let stderr_offset = optional_u64(arguments, "stderr_offset")?.unwrap_or(0) as usize;
+    let wait = Duration::from_secs(
+        optional_u64(arguments, "wait_seconds")?
+            .unwrap_or(0)
+            .min(MAX_POLL_WAIT_SECONDS),
+    );
+    let max_bytes = optional_u64(arguments, "max_bytes")?
+        .unwrap_or(DEFAULT_JOB_READ_BYTES as u64)
+        .clamp(MIN_JOB_READ_BYTES as u64, MAX_JOB_READ_BYTES as u64) as usize;
+    Ok(GetCommandOutputArgs {
+        job_id,
+        stdout_offset,
+        stderr_offset,
+        wait,
+        max_bytes,
+    })
+}
+
+#[derive(Debug)]
+struct CancelCommandArgs<'a> {
+    job_id: &'a str,
+    signal: russh::Sig,
+}
+
+fn cancel_command_args(arguments: &Value) -> Result<CancelCommandArgs<'_>> {
+    let job_id = required_nonempty_string(arguments, "job_id")?;
+    let signal = parse_signal(optional_string(arguments, "signal")?)?;
+    Ok(CancelCommandArgs { job_id, signal })
+}
+
+#[derive(Debug, PartialEq)]
+struct ListCommandsArgs<'a> {
+    status: &'a str,
+}
+
+fn list_commands_args(arguments: &Value) -> Result<ListCommandsArgs<'_>> {
+    let status = optional_string(arguments, "status")?.unwrap_or("all");
+    if !matches!(status, "all" | "running" | "finished") {
+        return Err(anyhow!(
+            "invalid status filter: {status} (expected all, running, or finished)"
+        ));
+    }
+    Ok(ListCommandsArgs { status })
 }
 
 #[derive(Debug, PartialEq)]
@@ -588,9 +706,7 @@ fn with_data_dir(result: &mut Value, data_dir: Option<std::path::PathBuf>) {
     }
 }
 
-async fn run_command(arguments: &Value, frontend: Frontend) -> Result<Value> {
-    let args = run_command_args(arguments)?;
-    let store = load_store(frontend)?;
+fn enforce_command_permissions(store: &ConfigStore, frontend: Frontend) -> Result<()> {
     if frontend.is_mcp() && !store.mcp_use_saved_credentials() {
         return Err(anyhow!(
             "using saved credentials is disabled in Settings > Interface > MCP"
@@ -601,6 +717,20 @@ async fn run_command(arguments: &Value, frontend: Frontend) -> Result<Value> {
             "arbitrary command execution is disabled in Settings > Interface > MCP"
         ));
     }
+    Ok(())
+}
+
+fn require_runtime(ctx: &CallContext) -> Result<std::sync::Arc<AutomationRuntime>> {
+    ctx.runtime.clone().ok_or_else(|| {
+        anyhow!("background command management requires an active MCP server runtime")
+    })
+}
+
+async fn run_command(arguments: &Value, ctx: CallContext) -> Result<Value> {
+    let args = run_command_args(arguments)?;
+    let frontend = ctx.frontend;
+    let store = load_store(frontend)?;
+    enforce_command_permissions(&store, frontend)?;
 
     let session = visible_session(&store, args.session_id, frontend)?.clone();
     if session.kind.as_str() != "ssh" {
@@ -615,6 +745,8 @@ async fn run_command(arguments: &Value, frontend: Frontend) -> Result<Value> {
             "sudo / run_as is disabled in Settings > Interface > MCP"
         ));
     }
+    drop(store);
+
     let password = session.password.as_str().to_string();
     if args.run_as.is_some() && password.contains(['\n', '\r']) {
         return Err(anyhow!(
@@ -642,13 +774,39 @@ async fn run_command(arguments: &Value, frontend: Frontend) -> Result<Value> {
         stdin.extend_from_slice(input.as_bytes());
     }
 
-    let mut result = crate::ssh::execute_command(
+    if args.background || args.wait_seconds.is_some() {
+        let runtime = require_runtime(&ctx)?;
+        let wait_duration = args.wait_seconds.unwrap_or(Duration::ZERO);
+        let max_duration = args.max_duration.max(wait_duration);
+        return runtime
+            .jobs()
+            .start_and_wait(JobStartRequest {
+                owner: ctx.owner,
+                session,
+                jump,
+                command: args.command.to_string(),
+                remote_command: remote,
+                stdin,
+                scrub_secret: with_password.then_some(password),
+                wait_duration,
+                max_duration,
+                max_output_bytes: args.max_output_bytes,
+                session_cancel: ctx.session_cancel,
+                progress: ctx.progress,
+            })
+            .await;
+    }
+
+    let mut result = crate::ssh::execute_command_with_options(
         session,
         jump,
         &remote,
         &stdin,
         args.timeout,
         args.max_output_bytes,
+        ctx.runtime.as_deref().map(|r| r.pool().as_ref()),
+        ctx.owner.as_deref(),
+        ctx.progress.as_ref(),
     )
     .await?;
     if args.run_as.is_some() {
@@ -680,6 +838,72 @@ fn list_audit_log(arguments: &Value, frontend: Frontend) -> Result<Value> {
         object.insert("log_path".into(), json!(path.to_string_lossy()));
     }
     Ok(result)
+}
+
+async fn get_command_output(arguments: &Value, ctx: CallContext) -> Result<Value> {
+    let args = get_command_output_args(arguments)?;
+    let frontend = ctx.frontend;
+    let store = load_store(frontend)?;
+    enforce_command_permissions(&store, frontend)?;
+    let runtime = require_runtime(&ctx)?;
+    let session_id = runtime
+        .jobs()
+        .job_session_id(args.job_id, ctx.owner.as_deref())
+        .await?;
+    visible_session(&store, &session_id, frontend)?;
+    drop(store);
+
+    runtime
+        .jobs()
+        .read_output(
+            args.job_id,
+            ctx.owner.as_deref(),
+            args.stdout_offset,
+            args.stderr_offset,
+            args.wait,
+            args.max_bytes,
+            ctx.progress.as_ref(),
+        )
+        .await
+}
+
+async fn cancel_command(arguments: &Value, ctx: CallContext) -> Result<Value> {
+    let args = cancel_command_args(arguments)?;
+    let frontend = ctx.frontend;
+    let store = load_store(frontend)?;
+    enforce_command_permissions(&store, frontend)?;
+    let runtime = require_runtime(&ctx)?;
+    let session_id = runtime
+        .jobs()
+        .job_session_id(args.job_id, ctx.owner.as_deref())
+        .await?;
+    visible_session(&store, &session_id, frontend)?;
+    drop(store);
+
+    runtime
+        .jobs()
+        .cancel(args.job_id, ctx.owner.as_deref(), args.signal)
+        .await
+}
+
+async fn list_commands(arguments: &Value, ctx: CallContext) -> Result<Value> {
+    let args = list_commands_args(arguments)?;
+    let frontend = ctx.frontend;
+    let store = load_store(frontend)?;
+    enforce_command_permissions(&store, frontend)?;
+    let runtime = require_runtime(&ctx)?;
+    let visible: HashSet<String> = store
+        .sessions()
+        .iter()
+        .filter(|session| exposed_to(session, frontend))
+        .map(|session| session.id.clone())
+        .collect();
+    drop(store);
+
+    Ok(runtime
+        .jobs()
+        .list(ctx.owner.as_deref(), args.status, &visible)
+        .await)
 }
 
 fn safe_session(session: &Session) -> Value {
@@ -955,6 +1179,9 @@ mod tests {
                 env: vec![],
                 stdin: None,
                 run_as: None,
+                background: false,
+                wait_seconds: None,
+                max_duration: secs(DEFAULT_BG_MAX_DURATION_SECONDS),
             }
         );
         assert_eq!(
@@ -974,6 +1201,52 @@ mod tests {
                 env: vec![],
                 stdin: None,
                 run_as: None,
+                background: false,
+                wait_seconds: None,
+                max_duration: secs(5),
+            }
+        );
+        assert_eq!(
+            run_command_args(&json!({
+                "session_id": ID,
+                "command": "make -j",
+                "wait_seconds": 15,
+                "max_duration_seconds": 600
+            }))
+            .unwrap(),
+            RunCommandArgs {
+                session_id: ID,
+                command: "make -j",
+                timeout: secs(DEFAULT_TIMEOUT_SECONDS),
+                max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+                cwd: None,
+                env: vec![],
+                stdin: None,
+                run_as: None,
+                background: false,
+                wait_seconds: Some(secs(15)),
+                max_duration: secs(600),
+            }
+        );
+        assert_eq!(
+            run_command_args(&json!({
+                "session_id": ID,
+                "command": "sleep 60",
+                "background": true
+            }))
+            .unwrap(),
+            RunCommandArgs {
+                session_id: ID,
+                command: "sleep 60",
+                timeout: secs(DEFAULT_TIMEOUT_SECONDS),
+                max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+                cwd: None,
+                env: vec![],
+                stdin: None,
+                run_as: None,
+                background: true,
+                wait_seconds: None,
+                max_duration: secs(DEFAULT_BG_MAX_DURATION_SECONDS),
             }
         );
         // Out-of-range values clamp to the advertised bounds.
@@ -981,11 +1254,15 @@ mod tests {
             "session_id": ID,
             "command": "ls",
             "timeout_seconds": 9999,
-            "max_output_bytes": 1
+            "max_output_bytes": 1,
+            "wait_seconds": 9999,
+            "max_duration_seconds": 999999
         });
         let clamped = run_command_args(&value).unwrap();
         assert_eq!(clamped.timeout, secs(MAX_TIMEOUT_SECONDS));
         assert_eq!(clamped.max_output_bytes, MIN_OUTPUT_BYTES);
+        assert_eq!(clamped.wait_seconds, Some(secs(MAX_TIMEOUT_SECONDS)));
+        assert_eq!(clamped.max_duration, secs(MAX_BG_DURATION_SECONDS));
         assert!(run_command_args(&json!({ "session_id": ID })).is_err());
         assert!(run_command_args(&json!({ "session_id": ID, "command": "  " })).is_err());
         assert!(run_command_args(&json!({ "command": "ls" })).is_err());
@@ -993,6 +1270,53 @@ mod tests {
             "session_id": ID, "command": "ls", "timeout_seconds": "5"
         }))
         .is_err());
+        assert!(run_command_args(&json!({
+            "session_id": ID, "command": "ls", "background": "true"
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn background_job_tool_arguments_are_validated() {
+        let minimal = json!({ "job_id": "job-1" });
+        let out = get_command_output_args(&minimal).unwrap();
+        assert_eq!(
+            out,
+            GetCommandOutputArgs {
+                job_id: "job-1",
+                stdout_offset: 0,
+                stderr_offset: 0,
+                wait: secs(0),
+                max_bytes: DEFAULT_JOB_READ_BYTES,
+            }
+        );
+        let clamped_json = json!({
+            "job_id": "job-1",
+            "stdout_offset": 100,
+            "stderr_offset": 20,
+            "wait_seconds": 999,
+            "max_bytes": 1
+        });
+        let clamped = get_command_output_args(&clamped_json).unwrap();
+        assert_eq!(clamped.wait, secs(MAX_POLL_WAIT_SECONDS));
+        assert_eq!(clamped.max_bytes, MIN_JOB_READ_BYTES);
+        assert!(get_command_output_args(&json!({})).is_err());
+        assert!(get_command_output_args(&json!({ "job_id": "  " })).is_err());
+
+        assert!(cancel_command_args(&json!({ "job_id": "job-1" })).is_ok());
+        assert!(cancel_command_args(&json!({ "job_id": "job-1", "signal": "KILL" })).is_ok());
+        assert!(cancel_command_args(&json!({ "job_id": "job-1", "signal": "NOPE" })).is_err());
+        assert!(cancel_command_args(&json!({})).is_err());
+
+        assert_eq!(
+            list_commands_args(&json!({})).unwrap(),
+            ListCommandsArgs { status: "all" }
+        );
+        assert_eq!(
+            list_commands_args(&json!({ "status": "running" })).unwrap(),
+            ListCommandsArgs { status: "running" }
+        );
+        assert!(list_commands_args(&json!({ "status": "unknown" })).is_err());
     }
 
     #[test]
